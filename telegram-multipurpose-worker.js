@@ -6374,10 +6374,18 @@ async function getProfileSnapshots(env) {
 async function scheduleEngagementCampaign(env) {
   const now = new Date();
   const tehran = getTehranParts(now);
-  const campaignId = engagementCampaignIdForDate(tehran);
-  if (!campaignId) return;
+  const campaignIds = engagementCampaignIdsForDate(tehran);
+  for (const campaignId of campaignIds) {
+    await scheduleSingleEngagementCampaign(env, now, tehran, campaignId);
+  }
+}
 
-  const targetTime = campaignId === 8 ? { hour: 18, minute: 30 } : { hour: 20, minute: 0 };
+async function scheduleSingleEngagementCampaign(env, now, tehran, campaignId) {
+  const targetTime = campaignId === 1
+    ? { hour: 18, minute: 0 }
+    : campaignId === 8
+      ? { hour: 18, minute: 30 }
+      : { hour: 20, minute: 0 };
   const currentTime = getTehranHourMinute(now.toISOString(), 0, 0);
   if ((currentTime.hour * 60 + currentTime.minute) < (targetTime.hour * 60 + targetTime.minute)) return;
 
@@ -6453,13 +6461,18 @@ async function scheduleEngagementCampaign(env) {
   await env.BOT_KV.put(markerKey, JSON.stringify(marker), { expirationTtl: 60 * 60 * 24 * 45 });
 }
 
-function engagementCampaignIdForDate(tehran) {
-  if (tehran.weekday === 5) return 8;
+function engagementCampaignIdsForDate(tehran) {
+  const campaignIds = [];
+  if (tehran.weekday === 6 || tehran.weekday === 2) campaignIds.push(1);
+  if (tehran.weekday === 5) campaignIds.push(8);
+
   const localDateMs = Date.UTC(tehran.year, tehran.month - 1, tehran.day);
   const daysSinceAnchor = Math.floor((localDateMs - ENGAGEMENT_CAMPAIGN_ANCHOR_MS) / (24 * 60 * 60 * 1000));
-  if (daysSinceAnchor < 0) return 0;
+  if (daysSinceAnchor < 0) return campaignIds;
   const cycleDay = ((daysSinceAnchor % 28) + 28) % 28;
-  return ({ 0: 1, 3: 2, 7: 3, 10: 4, 14: 5, 17: 6, 21: 7, 24: 9 })[cycleDay] || 0;
+  const rotatingCampaignId = ({ 3: 2, 7: 3, 10: 4, 14: 5, 17: 6, 21: 7, 24: 9 })[cycleDay];
+  if (rotatingCampaignId) campaignIds.push(rotatingCampaignId);
+  return [...new Set(campaignIds)];
 }
 
 async function shouldReceiveEngagementCampaign(env, userId, filter) {
