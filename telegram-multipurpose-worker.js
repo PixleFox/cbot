@@ -5357,7 +5357,9 @@ async function startYaldaSubmission(env, chatId, userId) {
       "✅ تصویر متعلق به خودت باشد و افراد حاضر بزرگسال و از انتشار آن مطلع باشند.",
       "🚫 عکس مخفیانه، کاملاً برهنه یا دارای افراد زیر ۱۸ سال پذیرفته نمی‌شود.",
       "",
-      "حالا عکس را به‌صورت Photo بفرست."
+      "🏷 بهتر است در کپشن عکس، اسم همسرت را به‌صورت یک هشتگ ثابت بنویسی؛ مثلاً #مریم. با این کار اعضا می‌توانند همه عکس‌های قبلی و بعدی او را یکجا ببینند و بشناسند.",
+      "",
+      "حالا عکس را به‌صورت Photo همراه با هشتگ اختیاری بفرست."
     ].join("\n"),
     keyboard([[{ text: "❌ لغو و برگشت", callback_data: "menu:home" }]])
   );
@@ -5394,6 +5396,7 @@ async function handleYaldaPhoto(env, message) {
   }
 
   const profile = await getProfile(env, userId);
+  const hashtag = extractYaldaHashtag(message.caption || "");
   const submission = {
     id: shortId(),
     userId,
@@ -5402,6 +5405,7 @@ async function handleYaldaPhoto(env, message) {
     fileId: photo.file_id,
     width: photo.width,
     height: photo.height,
+    hashtag,
     status: "pending",
     voteCount: 0,
     createdAt: new Date().toISOString()
@@ -5421,6 +5425,7 @@ async function handleYaldaPhoto(env, message) {
       `نام: ${submission.name}`,
       `کاربر: ${submission.username ? `@${submission.username}` : submission.userId}`,
       `ابعاد: ${submission.width}×${submission.height}`,
+      `هشتگ: ${submission.hashtag || "ثبت نشده"}`,
       `کد: ${submission.id}`
     ].join("\n"),
     keyboard([[
@@ -5443,6 +5448,7 @@ async function approveYaldaSubmission(env, query, submissionId) {
     "🍉 مسابقه عکس شب یلدا C Club",
     "",
     `📸 شماره شرکت‌کننده: ${submission.id}`,
+    ...(submission.hashtag ? [submission.hashtag] : []),
     "",
     "برای رأی دادن، دکمه زیر عکس را بزن.",
     "🏆 جایزه عکس برنده: ۳۰ تتر",
@@ -5463,6 +5469,11 @@ async function approveYaldaSubmission(env, query, submissionId) {
   await updateListItem(env, "yalda_submissions", submission.id, (item) => ({ ...item, ...submission }));
   await sendMessage(env, submission.userId, `✅ عکس یلدایی تو تأیید و در کانال منتشر شد.\n\nکد شرکت‌کننده: ${submission.id}`, keyboard(await getMainMenuForUser(env, submission.userId))).catch(() => {});
   await sendMessage(env, chatId, `✅ عکس منتشر شد و رأی‌گیری فعال است.\nکد: ${submission.id}`, keyboard(ADMIN_MENU));
+}
+
+function extractYaldaHashtag(value) {
+  const match = String(value || "").match(/(?:^|\s)#([\p{L}\p{N}_]{2,30})/u);
+  return match ? `#${match[1]}` : "";
 }
 
 async function rejectYaldaSubmission(env, query, submissionId) {
