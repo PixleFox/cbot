@@ -52,6 +52,21 @@ const CHANNEL_MIGRATION_MESSAGE = [
   "برای مشاهده اطلاعیه‌ها و محتوای اصلی، همین حالا عضو کانال جدید شو."
 ].join("\n");
 const ENGAGEMENT_CAMPAIGN_ANCHOR_MS = Date.UTC(2026, 10, 28);
+const YALDA_CONTEST_START_AT = Date.parse("2026-12-16T20:30:00.000Z");
+const YALDA_CONTEST_END_AT = Date.parse("2026-12-24T20:29:59.000Z");
+const YALDA_CALLOUT_START_DATE = "2026-12-17";
+const YALDA_CALLOUT_END_DATE = "2026-12-24";
+const YALDA_CALLOUT_BODY = [
+  "🍉 مسابقه عکس شب یلدا C Club",
+  "",
+  "عکس یلدایی خودت را برای مسابقه بفرست؛ عکس‌های تأییدشده در کانال اصلی منتشر می‌شوند و اعضای کانال به آن‌ها رأی می‌دهند.",
+  "",
+  "🏆 جایزه بهترین عکس: ۳۰ تتر",
+  "📊 برنده: عکسی که تا پایان پنجشنبه بیشترین رأی را بگیرد",
+  "🗓 مهلت ارسال و رأی‌گیری: پنجشنبه ۲۴ دسامبر، ساعت ۲۳:۵۹ به وقت تهران",
+  "",
+  "عکس باید باکیفیت، روشن، واضح و دارای حال‌وهوای یلدا باشد."
+].join("\n");
 const ENGAGEMENT_CAMPAIGNS = {
   1: {
     body: [
@@ -524,6 +539,7 @@ const TEST_TYPES = [
 ];
 
 const MAIN_MENU = [
+  [{ text: "🍉 ارسال عکس یلدایی | جایزه ۳۰ تتر", callback_data: "yalda:start" }],
   [{ text: "🧪 تست غیرت", callback_data: "menu:test" }],
   [{ text: "⭐ امتیاز من", callback_data: "points:show" }],
   [{ text: "🤝 آشنایی بول و کاکولد", callback_data: "directory:start" }],
@@ -592,6 +608,7 @@ const POST_TYPE_MENU = [
 ];
 
 const ADMIN_MENU = [
+  [{ text: "🍉 عکس‌های مسابقه یلدا", callback_data: "admin:list_yalda" }],
   [{ text: "🖼 درخواست‌های ساخت عکس", callback_data: "admin:list_custom_images" }],
   [
     { text: "⭐ ساخت پست ویژه", callback_data: "admin:special_post_start" },
@@ -659,6 +676,7 @@ export default {
       await scheduleFailedMediaBackfill(env);
       await publishWeeklyBullRegistrationPost(env);
       await scheduleEngagementCampaign(env);
+      await scheduleYaldaCallout(env);
       await Promise.all([
         migrationQueued ? Promise.resolve() : processBroadcastQueue(env),
         publishDueSpecialPosts(env),
@@ -738,6 +756,11 @@ async function handleMessage(message, env) {
   }
 
   const state = await getState(env, userId);
+
+  if (state?.mode === "yalda_wait_photo") {
+    await handleYaldaPhoto(env, message);
+    return;
+  }
 
   if (state?.mode === "custom_image_wait_photo") {
     await handleCustomImagePhoto(env, message);
@@ -1507,9 +1530,15 @@ async function handleCallback(query, env) {
   const userId = String(query.from.id);
   const chatId = String(query.message.chat.id);
   const data = query.data || "";
-  await answerCallback(env, query.id);
+  const isYaldaVote = data.startsWith("yalda:vote:");
+  if (!isYaldaVote) await answerCallback(env, query.id);
 
-  if (query.message.chat?.type !== "private" && !data.startsWith("post:") && !data.startsWith("proof:")) return;
+  if (isYaldaVote) {
+    await handleYaldaVote(env, query, data.replace("yalda:vote:", ""));
+    return;
+  }
+
+  if (query.message.chat?.type !== "private" && !data.startsWith("post:") && !data.startsWith("proof:") && !data.startsWith("yalda:")) return;
   if (!isAdmin(env, userId) && await notifyIfBanned(env, chatId, userId)) return;
 
   if (data === "membership:check") {
@@ -1550,6 +1579,30 @@ async function handleCallback(query, env) {
 
   if (data === "proof:start") {
     await startProof(env, chatId, userId);
+    return;
+  }
+
+  if (data === "yalda:start") {
+    if (!(await ensureRegistered(env, chatId, userId))) return;
+    await startYaldaSubmission(env, chatId, userId);
+    return;
+  }
+
+  if (data.startsWith("yalda:approve:")) {
+    if (!isAdmin(env, userId)) return;
+    await approveYaldaSubmission(env, query, data.replace("yalda:approve:", ""));
+    return;
+  }
+
+  if (data.startsWith("yalda:reject:")) {
+    if (!isAdmin(env, userId)) return;
+    await rejectYaldaSubmission(env, query, data.replace("yalda:reject:", ""));
+    return;
+  }
+
+  if (data.startsWith("yalda:view:")) {
+    if (!isAdmin(env, userId)) return;
+    await viewYaldaSubmission(env, query, data.replace("yalda:view:", ""));
     return;
   }
 
@@ -4761,6 +4814,11 @@ async function handleAdminCallback(env, query, data) {
     return;
   }
 
+  if (data === "admin:list_yalda") {
+    await listYaldaSubmissions(env, chatId);
+    return;
+  }
+
   if (data === "admin:special_post_start") {
     await clearState(env, String(query.from.id));
     await startSpecialPost(env, query);
@@ -5260,6 +5318,279 @@ async function closeSlot(env, query, slotId) {
 
 async function sendAdminPanel(env, chatId) {
   await sendMessage(env, chatId, "🛠 پنل ادمین\n\nچه کاری می‌خواهی انجام بدهی؟", keyboard(ADMIN_MENU));
+}
+
+function isYaldaContestOpen(now = Date.now()) {
+  return now >= YALDA_CONTEST_START_AT && now <= YALDA_CONTEST_END_AT;
+}
+
+async function startYaldaSubmission(env, chatId, userId) {
+  if (!isYaldaContestOpen()) {
+    await sendMessage(env, chatId, "🍉 مهلت ارسال عکس مسابقه یلدا به پایان رسیده است.", keyboard(BACK_TO_MENU));
+    return;
+  }
+
+  const existingId = await env.BOT_KV.get(`yalda_user_submission:${userId}`);
+  if (existingId) {
+    const existing = await getJson(env, `yalda:${existingId}`);
+    if (existing && ["pending", "published"].includes(existing.status)) {
+      const status = existing.status === "pending" ? "در انتظار بررسی ادمین" : `منتشرشده با ${Number(existing.voteCount || 0)} رأی`;
+      await sendMessage(env, chatId, `🍉 عکس یلدایی تو قبلاً ثبت شده است.\n\nوضعیت: ${status}`, keyboard(BACK_TO_MENU));
+      return;
+    }
+  }
+
+  await setState(env, userId, { mode: "yalda_wait_photo" });
+  await sendMessage(
+    env,
+    chatId,
+    [
+      "🍉 ارسال عکس مسابقه شب یلدا",
+      "",
+      "🏆 جایزه عکس برنده: ۳۰ تتر",
+      "",
+      "برای اینکه عکس تأیید شود:",
+      "✅ عکس روشن، واضح و بدون تاری باشد.",
+      "✅ ضلع بزرگ عکس حداقل ۱۰۰۰ پیکسل باشد.",
+      "✅ حال‌وهوای یلدا در عکس مشخص باشد.",
+      "✅ عکس بدون نوشته، واترمارک و اسکرین‌شات باشد.",
+      "✅ تصویر متعلق به خودت باشد و افراد حاضر بزرگسال و از انتشار آن مطلع باشند.",
+      "🚫 عکس مخفیانه، کاملاً برهنه یا دارای افراد زیر ۱۸ سال پذیرفته نمی‌شود.",
+      "",
+      "حالا عکس را به‌صورت Photo بفرست."
+    ].join("\n"),
+    keyboard([[{ text: "❌ لغو و برگشت", callback_data: "menu:home" }]])
+  );
+}
+
+async function handleYaldaPhoto(env, message) {
+  const chatId = String(message.chat.id);
+  const userId = String(message.from.id);
+  if (!isYaldaContestOpen()) {
+    await clearState(env, userId);
+    await sendMessage(env, chatId, "🍉 مهلت ارسال عکس مسابقه یلدا به پایان رسیده است.", keyboard(BACK_TO_MENU));
+    return;
+  }
+  if (!message.photo?.length) {
+    await sendMessage(env, chatId, "❌ در این مرحله فقط عکس بفرست. فایل، متن یا ویدیو پذیرفته نمی‌شود.");
+    return;
+  }
+
+  const photo = message.photo[message.photo.length - 1];
+  if (Math.max(Number(photo.width || 0), Number(photo.height || 0)) < 1000
+    || Math.min(Number(photo.width || 0), Number(photo.height || 0)) < 600) {
+    await sendMessage(env, chatId, "❌ کیفیت عکس کافی نیست. یک عکس واضح‌تر بفرست که ضلع بزرگ آن حداقل ۱۰۰۰ و ضلع کوچک آن حداقل ۶۰۰ پیکسل باشد.");
+    return;
+  }
+
+  const existingId = await env.BOT_KV.get(`yalda_user_submission:${userId}`);
+  if (existingId) {
+    const existing = await getJson(env, `yalda:${existingId}`);
+    if (existing && ["pending", "published"].includes(existing.status)) {
+      await clearState(env, userId);
+      await sendMessage(env, chatId, "❌ برای هر کاربر فقط یک عکس فعال در مسابقه مجاز است.", keyboard(BACK_TO_MENU));
+      return;
+    }
+  }
+
+  const profile = await getProfile(env, userId);
+  const submission = {
+    id: shortId(),
+    userId,
+    username: message.from.username || profile?.username || "",
+    name: profile?.name || message.from.first_name || "-",
+    fileId: photo.file_id,
+    width: photo.width,
+    height: photo.height,
+    status: "pending",
+    voteCount: 0,
+    createdAt: new Date().toISOString()
+  };
+  await env.BOT_KV.put(`yalda:${submission.id}`, JSON.stringify(submission));
+  await env.BOT_KV.put(`yalda_user_submission:${userId}`, submission.id, { expirationTtl: 60 * 60 * 24 * 60 });
+  await putListItem(env, "yalda_submissions", submission);
+  await clearState(env, userId);
+
+  await sendPhoto(
+    env,
+    env.ADMIN_CHAT_ID,
+    submission.fileId,
+    [
+      "🍉 عکس جدید مسابقه یلدا",
+      "",
+      `نام: ${submission.name}`,
+      `کاربر: ${submission.username ? `@${submission.username}` : submission.userId}`,
+      `ابعاد: ${submission.width}×${submission.height}`,
+      `کد: ${submission.id}`
+    ].join("\n"),
+    keyboard([[
+      { text: "✅ تأیید و انتشار", callback_data: `yalda:approve:${submission.id}` },
+      { text: "❌ رد", callback_data: `yalda:reject:${submission.id}` }
+    ]])
+  );
+  await sendMessage(env, chatId, "✅ عکس یلدایی ثبت شد و برای بررسی ادمین رفت. بعد از تأیید و انتشار بهت خبر می‌دهیم.", keyboard(await getMainMenuForUser(env, userId)));
+}
+
+async function approveYaldaSubmission(env, query, submissionId) {
+  const chatId = String(query.message.chat.id);
+  const submission = await getJson(env, `yalda:${submissionId}`);
+  if (!submission || submission.status !== "pending") {
+    await sendMessage(env, chatId, "این عکس پیدا نشد یا قبلاً بررسی شده است.", keyboard(ADMIN_MENU));
+    return;
+  }
+
+  const caption = appendCClubPostFooter([
+    "🍉 مسابقه عکس شب یلدا C Club",
+    "",
+    `📸 شماره شرکت‌کننده: ${submission.id}`,
+    "",
+    "برای رأی دادن، دکمه زیر عکس را بزن.",
+    "🏆 جایزه عکس برنده: ۳۰ تتر",
+    "⏳ پایان رأی‌گیری: پنجشنبه ۲۴ دسامبر، ساعت ۲۳:۵۹"
+  ].join("\n"), TELEGRAM_CAPTION_LIMIT);
+  const published = await sendPhoto(
+    env,
+    env.CHANNEL_ID || CHANNEL_USERNAME,
+    submission.fileId,
+    caption,
+    yaldaVoteKeyboard(submission)
+  );
+  submission.status = "published";
+  submission.publishedAt = new Date().toISOString();
+  submission.reviewedBy = String(query.from.id);
+  submission.channelMessageId = published.result?.message_id || "";
+  await env.BOT_KV.put(`yalda:${submission.id}`, JSON.stringify(submission));
+  await updateListItem(env, "yalda_submissions", submission.id, (item) => ({ ...item, ...submission }));
+  await sendMessage(env, submission.userId, `✅ عکس یلدایی تو تأیید و در کانال منتشر شد.\n\nکد شرکت‌کننده: ${submission.id}`, keyboard(await getMainMenuForUser(env, submission.userId))).catch(() => {});
+  await sendMessage(env, chatId, `✅ عکس منتشر شد و رأی‌گیری فعال است.\nکد: ${submission.id}`, keyboard(ADMIN_MENU));
+}
+
+async function rejectYaldaSubmission(env, query, submissionId) {
+  const chatId = String(query.message.chat.id);
+  const submission = await getJson(env, `yalda:${submissionId}`);
+  if (!submission || submission.status !== "pending") {
+    await sendMessage(env, chatId, "این عکس پیدا نشد یا قبلاً بررسی شده است.", keyboard(ADMIN_MENU));
+    return;
+  }
+  submission.status = "rejected";
+  submission.reviewedAt = new Date().toISOString();
+  submission.reviewedBy = String(query.from.id);
+  await env.BOT_KV.put(`yalda:${submission.id}`, JSON.stringify(submission));
+  await updateListItem(env, "yalda_submissions", submission.id, (item) => ({ ...item, ...submission }));
+  await env.BOT_KV.delete(`yalda_user_submission:${submission.userId}`);
+  await sendMessage(env, submission.userId, "❌ عکس یلدایی تأیید نشد. می‌توانی تا پایان مهلت، عکس باکیفیت دیگری بفرستی.", keyboard(await getMainMenuForUser(env, submission.userId))).catch(() => {});
+  await sendMessage(env, chatId, `❌ عکس رد شد.\nکد: ${submission.id}`, keyboard(ADMIN_MENU));
+}
+
+function yaldaVoteKeyboard(submission) {
+  return keyboard([[
+    { text: `🍉 رأی به این عکس | ${Number(submission.voteCount || 0)}`, callback_data: `yalda:vote:${submission.id}` }
+  ]]);
+}
+
+async function handleYaldaVote(env, query, submissionId) {
+  const userId = String(query.from.id);
+  if (Date.now() > YALDA_CONTEST_END_AT) {
+    await answerCallback(env, query.id, { text: "رأی‌گیری مسابقه یلدا به پایان رسیده است.", show_alert: true });
+    return;
+  }
+  const submission = await getJson(env, `yalda:${submissionId}`);
+  if (!submission || submission.status !== "published") {
+    await answerCallback(env, query.id, { text: "این عکس در رأی‌گیری فعال نیست.", show_alert: true });
+    return;
+  }
+
+  const voteKey = `yalda_vote:${userId}`;
+  const previousId = await env.BOT_KV.get(voteKey);
+  if (previousId === submissionId) {
+    await answerCallback(env, query.id, { text: `رأی تو قبلاً ثبت شده است. مجموع: ${Number(submission.voteCount || 0)}`, show_alert: false });
+    return;
+  }
+
+  if (previousId) {
+    const previous = await getJson(env, `yalda:${previousId}`);
+    if (previous?.status === "published") {
+      previous.voteCount = Math.max(0, Number(previous.voteCount || 0) - 1);
+      await env.BOT_KV.put(`yalda:${previous.id}`, JSON.stringify(previous));
+      await updateListItem(env, "yalda_submissions", previous.id, (item) => ({ ...item, voteCount: previous.voteCount }));
+      await updateYaldaVoteButton(env, previous);
+    }
+  }
+
+  submission.voteCount = Number(submission.voteCount || 0) + 1;
+  await env.BOT_KV.put(`yalda:${submission.id}`, JSON.stringify(submission));
+  await updateListItem(env, "yalda_submissions", submission.id, (item) => ({ ...item, voteCount: submission.voteCount }));
+  await env.BOT_KV.put(voteKey, submission.id, { expirationTtl: 60 * 60 * 24 * 60 });
+  await updateYaldaVoteButton(env, submission);
+  await answerCallback(env, query.id, { text: `✅ رأی تو ثبت شد. مجموع رأی این عکس: ${submission.voteCount}`, show_alert: false });
+}
+
+async function updateYaldaVoteButton(env, submission) {
+  if (!submission.channelMessageId) return;
+  try {
+    await telegram(env, "editMessageReplyMarkup", {
+      chat_id: env.CHANNEL_ID || CHANNEL_USERNAME,
+      message_id: submission.channelMessageId,
+      reply_markup: yaldaVoteKeyboard(submission).reply_markup
+    });
+  } catch {
+    // The channel post may have been removed manually.
+  }
+}
+
+async function listYaldaSubmissions(env, chatId) {
+  const submissions = uniqueListItems(await getList(env, "yalda_submissions"), "id")
+    .sort((a, b) => Number(b.voteCount || 0) - Number(a.voteCount || 0));
+  if (!submissions.length) {
+    await sendMessage(env, chatId, "🍉 هنوز عکسی برای مسابقه یلدا ثبت نشده است.", keyboard(ADMIN_MENU));
+    return;
+  }
+  const lines = ["🍉 مسابقه عکس یلدا", ""];
+  const rows = [];
+  for (const submission of submissions.slice(0, 30)) {
+    const status = submission.status === "pending" ? "در انتظار" : submission.status === "published" ? "منتشرشده" : "ردشده";
+    lines.push(`${status} | ${Number(submission.voteCount || 0)} رأی | ${submission.name || "-"} | کد ${submission.id}`);
+    rows.push([{ text: `👁 مشاهده ${submission.id}`, callback_data: `yalda:view:${submission.id}` }]);
+    if (submission.status === "pending") {
+      rows.push([
+        { text: `✅ تأیید ${submission.id}`, callback_data: `yalda:approve:${submission.id}` },
+        { text: "❌ رد", callback_data: `yalda:reject:${submission.id}` }
+      ]);
+    }
+  }
+  rows.push([{ text: "↩️ پنل ادمین", callback_data: "admin:panel" }]);
+  await sendMessage(env, chatId, lines.join("\n"), keyboard(rows));
+}
+
+async function viewYaldaSubmission(env, query, submissionId) {
+  const chatId = String(query.message.chat.id);
+  const submission = await getJson(env, `yalda:${submissionId}`);
+  if (!submission) {
+    await sendMessage(env, chatId, "این عکس پیدا نشد.", keyboard(ADMIN_MENU));
+    return;
+  }
+  const rows = submission.status === "pending"
+    ? [[
+        { text: "✅ تأیید و انتشار", callback_data: `yalda:approve:${submission.id}` },
+        { text: "❌ رد", callback_data: `yalda:reject:${submission.id}` }
+      ]]
+    : [];
+  rows.push([{ text: "🍉 فهرست مسابقه", callback_data: "admin:list_yalda" }]);
+  await sendPhoto(
+    env,
+    chatId,
+    submission.fileId,
+    [
+      "🍉 جزئیات عکس مسابقه",
+      "",
+      `نام: ${submission.name || "-"}`,
+      `کاربر: ${submission.username ? `@${submission.username}` : submission.userId}`,
+      `وضعیت: ${submission.status}`,
+      `رأی: ${Number(submission.voteCount || 0)}`,
+      `کد: ${submission.id}`
+    ].join("\n"),
+    keyboard(rows)
+  );
 }
 
 async function startSpecialPost(env, query) {
@@ -6369,6 +6700,76 @@ async function getProfileSnapshots(env) {
     if (profile?.registered && profile.userId) byUser.set(String(profile.userId), profile);
   }
   return [...byUser.values()];
+}
+
+async function scheduleYaldaCallout(env) {
+  const now = new Date();
+  const tehran = getTehranParts(now);
+  const dateKey = tehranDateKey(now.toISOString());
+  if (dateKey < YALDA_CALLOUT_START_DATE || dateKey > YALDA_CALLOUT_END_DATE) return;
+  const currentTime = getTehranHourMinute(now.toISOString(), 0, 0);
+  if ((currentTime.hour * 60 + currentTime.minute) < 18 * 60) return;
+
+  const markerKey = `yalda_callout:${dateKey}`;
+  const marker = (await getJson(env, markerKey)) || {
+    dateKey,
+    botQueued: false,
+    channelSent: false,
+    createdAt: new Date().toISOString()
+  };
+  if (marker.status === "complete") return;
+
+  if (!marker.botQueued) {
+    const queue = (await getJson(env, "broadcast_queue")) || [];
+    const jobId = `yalda_callout:${dateKey}`;
+    const alreadyQueued = queue.some((job) => job.id === jobId);
+    if (!alreadyQueued && queue.length >= 10) return;
+    if (!alreadyQueued) {
+      const recipients = (await getProfileSnapshots(env)).map((profile) => String(profile.userId));
+      if (recipients.length) {
+        queue.push({
+          id: jobId,
+          adminChatId: String(env.ADMIN_CHAT_ID),
+          body: YALDA_CALLOUT_BODY,
+          extra: keyboard([[{ text: "🍉 ارسال عکس یلدایی", callback_data: "yalda:start" }]]),
+          recipients,
+          sent: 0,
+          failed: 0,
+          skipped: 0,
+          total: recipients.length,
+          notifyAdminOnComplete: false,
+          createdAt: new Date().toISOString()
+        });
+        await env.BOT_KV.put("broadcast_queue", JSON.stringify(queue));
+      }
+    }
+    marker.botQueued = true;
+    marker.botQueuedAt = new Date().toISOString();
+    await env.BOT_KV.put(markerKey, JSON.stringify(marker), { expirationTtl: 60 * 60 * 24 * 30 });
+  }
+
+  if (!marker.channelSent) {
+    try {
+      await sendMessage(
+        env,
+        env.CHANNEL_ID || CHANNEL_USERNAME,
+        appendCClubPostFooter(YALDA_CALLOUT_BODY, TELEGRAM_MESSAGE_LIMIT),
+        keyboard([[{ text: "🍉 شرکت در مسابقه و ارسال عکس", url: "https://t.me/cucksclubbot" }]])
+      );
+      marker.channelSent = true;
+      marker.channelSentAt = new Date().toISOString();
+    } catch (error) {
+      marker.channelError = String(error?.message || error);
+      marker.channelErrorAt = new Date().toISOString();
+      await env.BOT_KV.put(markerKey, JSON.stringify(marker), { expirationTtl: 60 * 60 * 24 * 30 });
+      await safeNotifyAdmin(env, `⚠️ انتشار فراخوان یلدا در کانال ناموفق بود.\n\n${marker.channelError}`);
+      return;
+    }
+  }
+
+  marker.status = "complete";
+  marker.completedAt = new Date().toISOString();
+  await env.BOT_KV.put(markerKey, JSON.stringify(marker), { expirationTtl: 60 * 60 * 24 * 30 });
 }
 
 async function scheduleEngagementCampaign(env) {
@@ -8053,7 +8454,10 @@ async function getMainMenuForUser(env, userId) {
   const profile = await getProfile(env, userId);
   if (!profile?.registered) return LOCKED_MENU;
 
-  const rows = MAIN_MENU.filter((row) => directoryRole(profile) || row[0]?.callback_data !== "directory:start");
+  const rows = MAIN_MENU.filter((row) => {
+    if (row[0]?.callback_data === "yalda:start" && !isYaldaContestOpen()) return false;
+    return directoryRole(profile) || row[0]?.callback_data !== "directory:start";
+  });
   if (profile.gender === "male" && profile.type === "cuckold" && !profile.cuckoldVerified) {
     rows.splice(1, 0, [{ text: "🧾 اثبات کاکولدی", callback_data: "proof:start" }]);
   }
@@ -8954,8 +9358,8 @@ async function sendDocumentFile(env, chatId, document, caption, extra = {}) {
   });
 }
 
-async function answerCallback(env, callbackQueryId) {
-  return telegram(env, "answerCallbackQuery", { callback_query_id: callbackQueryId });
+async function answerCallback(env, callbackQueryId, extra = {}) {
+  return telegram(env, "answerCallbackQuery", { callback_query_id: callbackQueryId, ...extra });
 }
 
 async function sendDocument(env, chatId, content, filename, caption, mimeType = "application/octet-stream") {
