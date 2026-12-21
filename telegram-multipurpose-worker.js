@@ -6719,68 +6719,81 @@ async function scheduleYaldaCallout(env) {
   const dateKey = tehranDateKey(now.toISOString());
   if (dateKey < YALDA_CALLOUT_START_DATE || dateKey > YALDA_CALLOUT_END_DATE) return;
   const currentTime = getTehranHourMinute(now.toISOString(), 0, 0);
-  if ((currentTime.hour * 60 + currentTime.minute) < 18 * 60) return;
+  const minutes = currentTime.hour * 60 + currentTime.minute;
 
-  const markerKey = `yalda_callout:${dateKey}`;
-  const marker = (await getJson(env, markerKey)) || {
-    dateKey,
-    botQueued: false,
-    channelSent: false,
-    createdAt: new Date().toISOString()
-  };
-  if (marker.status === "complete") return;
-
-  if (!marker.botQueued) {
-    const queue = (await getJson(env, "broadcast_queue")) || [];
-    const jobId = `yalda_callout:${dateKey}`;
-    const alreadyQueued = queue.some((job) => job.id === jobId);
-    if (!alreadyQueued && queue.length >= 10) return;
-    if (!alreadyQueued) {
-      const recipients = (await getProfileSnapshots(env)).map((profile) => String(profile.userId));
-      if (recipients.length) {
-        queue.push({
-          id: jobId,
-          adminChatId: String(env.ADMIN_CHAT_ID),
-          body: YALDA_CALLOUT_BODY,
-          extra: keyboard([[{ text: "🍉 ارسال عکس یلدایی", callback_data: "yalda:start" }]]),
-          recipients,
-          sent: 0,
-          failed: 0,
-          skipped: 0,
-          total: recipients.length,
-          notifyAdminOnComplete: false,
-          createdAt: new Date().toISOString()
-        });
-        await env.BOT_KV.put("broadcast_queue", JSON.stringify(queue));
-      }
-    }
-    marker.botQueued = true;
-    marker.botQueuedAt = new Date().toISOString();
-    await env.BOT_KV.put(markerKey, JSON.stringify(marker), { expirationTtl: 60 * 60 * 24 * 30 });
+  if (minutes >= 12 * 60 && minutes < 20 * 60) {
+    await queueYaldaBotCallout(env, dateKey, "noon");
+  } else if (minutes >= 20 * 60) {
+    await queueYaldaBotCallout(env, dateKey, "evening");
   }
 
-  if (!marker.channelSent) {
+  if (minutes < 18 * 60) return;
+  const channelMarkerKey = `yalda_channel_callout_v2:${dateKey}`;
+  if (await env.BOT_KV.get(channelMarkerKey)) return;
+  try {
+    await sendMessage(
+      env,
+      env.CHANNEL_ID || CHANNEL_USERNAME,
+      appendCClubPostFooter(YALDA_CALLOUT_BODY, TELEGRAM_MESSAGE_LIMIT),
+      keyboard([[{ text: "🍉 شرکت در مسابقه و ارسال عکس", url: "https://t.me/cucksclubbot" }]])
+    );
+    await env.BOT_KV.put(channelMarkerKey, "sent", { expirationTtl: 60 * 60 * 24 * 30 });
+  } catch (error) {
+    await safeNotifyAdmin(env, `⚠️ انتشار فراخوان یلدا در کانال ناموفق بود.\n\n${String(error?.message || error)}`);
+  }
+}
+
+async function queueYaldaBotCallout(env, dateKey, slot) {
+  const markerKey = `yalda_bot_callout_v2:${dateKey}:${slot}`;
+  if (await env.BOT_KV.get(markerKey)) return;
+  const queue = (await getJson(env, "broadcast_queue")) || [];
+  const jobId = `yalda_callout_v2:${dateKey}:${slot}`;
+  if (queue.some((job) => job.id === jobId)) {
+    await env.BOT_KV.put(markerKey, "queued", { expirationTtl: 60 * 60 * 24 * 30 });
+    return;
+  }
+  if (queue.length >= 10) return;
+
+  const recipients = await getYaldaBroadcastAudience(env);
+  if (recipients.length) {
+    queue.push({
+      id: jobId,
+      adminChatId: String(env.ADMIN_CHAT_ID),
+      body: YALDA_CALLOUT_BODY,
+      extra: keyboard([[{ text: "🍉 ارسال عکس یلدایی", callback_data: "yalda:start" }]]),
+      filter: "yalda_no_submission",
+      recipients,
+      sent: 0,
+      failed: 0,
+      skipped: 0,
+      total: recipients.length,
+      notifyAdminOnComplete: false,
+      createdAt: new Date().toISOString()
+    });
+    await env.BOT_KV.put("broadcast_queue", JSON.stringify(queue));
+  }
+  await env.BOT_KV.put(markerKey, "queued", { expirationTtl: 60 * 60 * 24 * 30 });
+}
+
+async function getYaldaBroadcastAudience(env) {
+  const cacheKey = "yalda_broadcast_audience:v2";
+  const cached = (await getJson(env, cacheKey)) || [];
+  const knownUsers = await getList(env, "known_users");
+  const userIds = new Set(cached.map(String));
+  for (const user of knownUsers) {
+    if (/^\d+$/.test(String(user?.userId || ""))) userIds.add(String(user.userId));
+  }
+
+  if (!cached.length) {
     try {
-      await sendMessage(
-        env,
-        env.CHANNEL_ID || CHANNEL_USERNAME,
-        appendCClubPostFooter(YALDA_CALLOUT_BODY, TELEGRAM_MESSAGE_LIMIT),
-        keyboard([[{ text: "🍉 شرکت در مسابقه و ارسال عکس", url: "https://t.me/cucksclubbot" }]])
-      );
-      marker.channelSent = true;
-      marker.channelSentAt = new Date().toISOString();
-    } catch (error) {
-      marker.channelError = String(error?.message || error);
-      marker.channelErrorAt = new Date().toISOString();
-      await env.BOT_KV.put(markerKey, JSON.stringify(marker), { expirationTtl: 60 * 60 * 24 * 30 });
-      await safeNotifyAdmin(env, `⚠️ انتشار فراخوان یلدا در کانال ناموفق بود.\n\n${marker.channelError}`);
-      return;
+      for (const userId of await getAllKnownBotUserIds(env)) userIds.add(String(userId));
+    } catch {
+      // The known-users list still provides a safe fallback audience.
     }
   }
-
-  marker.status = "complete";
-  marker.completedAt = new Date().toISOString();
-  await env.BOT_KV.put(markerKey, JSON.stringify(marker), { expirationTtl: 60 * 60 * 24 * 30 });
+  const recipients = [...userIds];
+  await env.BOT_KV.put(cacheKey, JSON.stringify(recipients), { expirationTtl: 60 * 60 * 24 * 10 });
+  return recipients;
 }
 
 async function scheduleEngagementCampaign(env) {
@@ -6889,6 +6902,12 @@ function engagementCampaignIdsForDate(tehran) {
 
 async function shouldReceiveEngagementCampaign(env, userId, filter) {
   if (!filter) return true;
+  if (filter === "yalda_no_submission") {
+    const submissionId = await env.BOT_KV.get(`yalda_user_submission:${userId}`);
+    if (!submissionId) return true;
+    const submission = await getJson(env, `yalda:${submissionId}`);
+    return !submission || !["pending", "published"].includes(submission.status);
+  }
   const profile = await getProfile(env, userId);
   if (!profile?.registered) return false;
   const role = directoryRole(profile);
