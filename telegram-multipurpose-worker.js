@@ -7017,13 +7017,19 @@ async function publishYaldaLeaderboard(env, force = false) {
 
   const leaderboardText = appendCClubPostFooter(lines.join("\n"), TELEGRAM_MESSAGE_LIMIT);
   let sent;
+  let updatedExisting = false;
   if (force && state.channelMessageId) {
-    sent = await editMessageText(
-      env,
-      env.CHANNEL_ID || CHANNEL_USERNAME,
-      state.channelMessageId,
-      leaderboardText
-    );
+    try {
+      sent = await editMessageText(
+        env,
+        env.CHANNEL_ID || CHANNEL_USERNAME,
+        state.channelMessageId,
+        leaderboardText
+      );
+      updatedExisting = true;
+    } catch {
+      sent = await sendMessage(env, env.CHANNEL_ID || CHANNEL_USERNAME, leaderboardText);
+    }
   } else {
     sent = await sendMessage(env, env.CHANNEL_ID || CHANNEL_USERNAME, leaderboardText);
   }
@@ -7034,7 +7040,7 @@ async function publishYaldaLeaderboard(env, force = false) {
     participantCount: submissions.length,
     channelMessageId: sent.result?.message_id || ""
   }), { expirationTtl: 60 * 60 * 24 * 30 });
-  return { ok: true, status: force && state.channelMessageId ? "updated" : "published", participantCount: submissions.length, nextAt };
+  return { ok: true, status: updatedExisting ? "updated" : "published", participantCount: submissions.length, nextAt };
 }
 
 async function ensureYaldaPublishedNumbers(env, submissions) {
