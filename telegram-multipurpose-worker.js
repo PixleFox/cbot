@@ -194,6 +194,11 @@ const GROUP_FAKE_CLAIM_PATTERNS = [
   /(?:ai\s*generated|deep\s*fake)/i,
   /(?:مال|عکس)\s*خودش\s*نیست/u
 ];
+const GROUP_FAKE_AI_MENTION_TERMS = [
+  "فیک", "جعلی", "ساختگی", "هوش مصنوعی", "هوشمصنوعی", "دیپ فیک", "دیپفیک",
+  "فتوشاپ", "فوتوشاپ", "چت جی پی تی", "چتجیپیتی", "میدجرنی", "استیبل دیفیوژن"
+];
+const GROUP_FAKE_AI_ENGLISH_PATTERN = /(?:^|[^a-z])(?:ai|a\s*\.?\s*i|fake|deep\s*fake|deepfake|ai\s*generated|artificial\s*intelligence|midjourney|stable\s*diffusion|chatgpt)(?:$|[^a-z])/i;
 const GROUP_FIGHT_PATTERNS = [
   /خفه\s*شو/u,
   /گمشو/u,
@@ -971,8 +976,6 @@ async function handleMessage(message, env) {
 }
 
 async function handleDiscussionGroupMessage(env, message) {
-  if (!isConfiguredDiscussionGroup(env, message.chat)) return;
-
   const chatId = String(message.chat.id);
   if (message.is_automatic_forward) {
     if (isCommentDiscussionGroup(env, message.chat) && (message.photo?.length || message.video?.file_id)) {
@@ -982,6 +985,13 @@ async function handleDiscussionGroupMessage(env, message) {
     return;
   }
   if (!message.from?.id || message.from.is_bot) return;
+
+  if (hasFakeAiMention(message)) {
+    await muteFakeAiMentionInCurrentGroup(env, message);
+    return;
+  }
+
+  if (!isConfiguredDiscussionGroup(env, message.chat)) return;
 
   if (!(await enforceMainChannelMembership(env, message))) return;
   if (await moderateDiscussionGroupMessage(env, message)) return;
@@ -1038,6 +1048,84 @@ async function handleDiscussionGroupMessage(env, message) {
   } catch {
     // Award remains valid even if the user has disabled private bot notifications.
   }
+}
+
+function hasFakeAiMention(message) {
+  const normalized = normalizeModerationText(message.text || message.caption || "");
+  if (!normalized) return false;
+  const compact = normalized.replace(/[\s._-]+/g, "");
+  if (GROUP_FAKE_AI_MENTION_TERMS.some((term) => {
+    const normalizedTerm = normalizeModerationText(term);
+    return normalized.includes(normalizedTerm) || compact.includes(normalizedTerm.replace(/[\s._-]+/g, ""));
+  })) return true;
+  return GROUP_FAKE_AI_ENGLISH_PATTERN.test(normalized);
+}
+
+async function muteFakeAiMentionInCurrentGroup(env, message) {
+  const chatId = String(message.chat.id);
+  const userId = String(message.from.id);
+  if (isAdmin(env, userId)) return;
+  try {
+    if (await isTelegramChatAdmin(env, chatId, userId)) return;
+  } catch {
+    // Continue; Telegram will reject restriction if this user is an administrator.
+  }
+
+  try {
+    await telegram(env, "deleteMessage", { chat_id: chatId, message_id: message.message_id });
+  } catch (error) {
+    await safeNotifyAdmin(env, `⚠️ حذف پیام مربوط به ادعای فیک/AI در گروه ${chatId} ناموفق بود.\n${String(error?.message || error)}`);
+  }
+
+  const untilDate = Math.floor(Date.now() / 1000) + GROUP_MUTE_SECONDS;
+  try {
+    await telegram(env, "restrictChatMember", {
+      chat_id: chatId,
+      user_id: userId,
+      until_date: untilDate,
+      use_independent_chat_permissions: true,
+      permissions: {
+        can_send_messages: false,
+        can_send_audios: false,
+        can_send_documents: false,
+        can_send_photos: false,
+        can_send_videos: false,
+        can_send_video_notes: false,
+        can_send_voice_notes: false,
+        can_send_polls: false,
+        can_send_other_messages: false,
+        can_add_web_page_previews: false,
+        can_change_info: false,
+        can_invite_users: false,
+        can_pin_messages: false,
+        can_manage_topics: false
+      }
+    });
+  } catch (error) {
+    await safeNotifyAdmin(env, `⚠️ سکوت کاربر ${userId} در گروه ${chatId} ناموفق بود. ربات باید دسترسی Restrict members داشته باشد.\n${String(error?.message || error)}`);
+    return;
+  }
+
+  await env.BOT_KV.put(`group_fake_ai_mute:${chatId}:${userId}`, JSON.stringify({
+    userId,
+    chatId,
+    messageId: message.message_id,
+    mutedUntil: new Date(untilDate * 1000).toISOString(),
+    createdAt: new Date().toISOString()
+  }), { expirationTtl: 60 * 60 * 24 * 30 });
+
+  const userLabel = message.from.username
+    ? `@${message.from.username}`
+    : cleanText([message.from.first_name, message.from.last_name].filter(Boolean).join(" ")) || userId;
+  await sendMessage(
+    env,
+    chatId,
+    [
+      `\u200F🔇 کاربر \u2068${userLabel}\u2069 برای ۳ روز سکوت شد.`,
+      "\u200F🗑 پیام حذف شد.",
+      "\u200F📌 دلیل: اشاره به فیک، جعلی یا هوش مصنوعی بودن افراد و محتوا"
+    ].join("\n")
+  );
 }
 
 async function awardCommentPoint(env, profile, event) {
