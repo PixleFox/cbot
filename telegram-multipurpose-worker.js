@@ -5684,22 +5684,31 @@ async function handleYaldaVote(env, query, submissionId) {
     return;
   }
 
-  if (previousId) {
-    const previous = await getJson(env, `yalda:${previousId}`);
-    if (previous?.status === "published") {
-      previous.voteCount = Math.max(0, Number(previous.voteCount || 0) - 1);
-      await env.BOT_KV.put(`yalda:${previous.id}`, JSON.stringify(previous));
-      await updateListItem(env, "yalda_submissions", previous.id, (item) => ({ ...item, voteCount: previous.voteCount }));
-      await updateYaldaVoteButton(env, previous);
+  await answerCallback(env, query.id, { text: "⏳ رأی در حال ثبت است...", show_alert: false });
+  try {
+    if (previousId) {
+      const previous = await getJson(env, `yalda:${previousId}`);
+      if (previous?.status === "published") {
+        previous.voteCount = Math.max(0, Number(previous.voteCount || 0) - 1);
+        await env.BOT_KV.put(`yalda:${previous.id}`, JSON.stringify(previous));
+        await updateListItem(env, "yalda_submissions", previous.id, (item) => ({ ...item, voteCount: previous.voteCount }));
+        await updateYaldaVoteButton(env, previous);
+      }
+    }
+
+    submission.voteCount = Number(submission.voteCount || 0) + 1;
+    await env.BOT_KV.put(`yalda:${submission.id}`, JSON.stringify(submission));
+    await updateListItem(env, "yalda_submissions", submission.id, (item) => ({ ...item, voteCount: submission.voteCount }));
+    await env.BOT_KV.put(voteKey, submission.id, { expirationTtl: 60 * 60 * 24 * 60 });
+    await updateYaldaVoteButton(env, submission);
+  } catch (error) {
+    await safeNotifyAdmin(env, `⚠️ خطای ثبت رأی یلدا\n\nکاربر: ${userId}\nشرکت‌کننده: ${submissionId}\n${String(error?.stack || error)}`);
+    try {
+      await sendMessage(env, userId, "❌ ثبت رأی کامل نشد. لطفاً دوباره دکمه رأی را بزن.");
+    } catch {
+      // The voter may not have started a private chat with the bot.
     }
   }
-
-  submission.voteCount = Number(submission.voteCount || 0) + 1;
-  await env.BOT_KV.put(`yalda:${submission.id}`, JSON.stringify(submission));
-  await updateListItem(env, "yalda_submissions", submission.id, (item) => ({ ...item, voteCount: submission.voteCount }));
-  await env.BOT_KV.put(voteKey, submission.id, { expirationTtl: 60 * 60 * 24 * 60 });
-  await updateYaldaVoteButton(env, submission);
-  await answerCallback(env, query.id, { text: `✅ رأی تو ثبت شد. مجموع رأی این عکس: ${submission.voteCount}`, show_alert: false });
 }
 
 async function updateYaldaVoteButton(env, submission) {
