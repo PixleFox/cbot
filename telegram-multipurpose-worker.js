@@ -977,6 +977,7 @@ async function handleDiscussionGroupMessage(env, message) {
   if (message.is_automatic_forward) {
     if (isCommentDiscussionGroup(env, message.chat) && (message.photo?.length || message.video?.file_id)) {
       await env.BOT_KV.put(`media_comment_thread:${chatId}:${message.message_id}`, "1", { expirationTtl: 60 * 60 * 24 * 120 });
+      await attachYaldaVoteToDiscussion(env, message);
     }
     return;
   }
@@ -5444,13 +5445,19 @@ async function approveYaldaSubmission(env, query, submissionId) {
     return;
   }
 
+  if (!submission.participantNumber) {
+    submission.participantNumber = await reserveYaldaParticipantNumber(env, submission.id);
+    await env.BOT_KV.put(`yalda:${submission.id}`, JSON.stringify(submission));
+    await updateListItem(env, "yalda_submissions", submission.id, (item) => ({ ...item, participantNumber: submission.participantNumber }));
+  }
+
   const caption = appendCClubPostFooter([
     "🍉 مسابقه عکس شب یلدا C Club",
     "",
-    `📸 شماره شرکت‌کننده: ${submission.id}`,
+    `📸 شرکت‌کننده شماره ${submission.participantNumber}`,
     ...(submission.hashtag ? [submission.hashtag] : []),
     "",
-    "برای رأی دادن، دکمه زیر عکس را بزن.",
+    "💬 برای نظر دادن و رأی دادن، بخش کامنت‌های همین پست را باز کن.",
     "🏆 جایزه عکس برنده: ۳۰ تتر",
     "⏳ پایان رأی‌گیری: پنجشنبه ۲۴ دسامبر، ساعت ۲۳:۵۹"
   ].join("\n"), TELEGRAM_CAPTION_LIMIT);
@@ -5458,22 +5465,78 @@ async function approveYaldaSubmission(env, query, submissionId) {
     env,
     env.CHANNEL_ID || CHANNEL_USERNAME,
     submission.fileId,
-    caption,
-    yaldaVoteKeyboard(submission)
+    caption
   );
+  const latestAfterPublish = await getJson(env, `yalda:${submission.id}`);
+  if (latestAfterPublish?.voteMessageId) {
+    submission.voteChatId = latestAfterPublish.voteChatId;
+    submission.voteMessageId = latestAfterPublish.voteMessageId;
+    submission.discussionRootMessageId = latestAfterPublish.discussionRootMessageId;
+  }
   submission.status = "published";
   submission.publishedAt = new Date().toISOString();
   submission.reviewedBy = String(query.from.id);
   submission.channelMessageId = published.result?.message_id || "";
   await env.BOT_KV.put(`yalda:${submission.id}`, JSON.stringify(submission));
+  if (submission.channelMessageId) {
+    await env.BOT_KV.put(`yalda_channel_message:${submission.channelMessageId}`, submission.id, { expirationTtl: 60 * 60 * 24 * 120 });
+  }
   await updateListItem(env, "yalda_submissions", submission.id, (item) => ({ ...item, ...submission }));
-  await sendMessage(env, submission.userId, `✅ عکس یلدایی تو تأیید و در کانال منتشر شد.\n\nکد شرکت‌کننده: ${submission.id}`, keyboard(await getMainMenuForUser(env, submission.userId))).catch(() => {});
-  await sendMessage(env, chatId, `✅ عکس منتشر شد و رأی‌گیری فعال است.\nکد: ${submission.id}`, keyboard(ADMIN_MENU));
+  await sendMessage(env, submission.userId, `✅ عکس یلدایی تو تأیید و در کانال منتشر شد.\n\n📸 شماره شرکت‌کننده: ${submission.participantNumber}`, keyboard(await getMainMenuForUser(env, submission.userId))).catch(() => {});
+  await sendMessage(env, chatId, `✅ عکس منتشر شد؛ کامنت و رأی‌گیری در بخش نظرات فعال می‌شود.\nشماره شرکت‌کننده: ${submission.participantNumber}`, keyboard(ADMIN_MENU));
+}
+
+async function reserveYaldaParticipantNumber(env, submissionId) {
+  const counterKey = "yalda_participant_counter";
+  let current = Number(await env.BOT_KV.get(counterKey) || 0);
+  if (!current) {
+    const submissions = uniqueListItems(await getList(env, "yalda_submissions"), "id");
+    const highestAssigned = submissions.reduce((max, item) => Math.max(max, Number(item.participantNumber || 0)), 0);
+    const publishedCount = submissions.filter((item) => item.status === "published").length;
+    current = Math.max(highestAssigned, publishedCount);
+  }
+  const next = current + 1;
+  await env.BOT_KV.put(counterKey, String(next));
+  await env.BOT_KV.put(`yalda_participant:${next}`, submissionId, { expirationTtl: 60 * 60 * 24 * 120 });
+  return next;
 }
 
 function extractYaldaHashtag(value) {
   const match = String(value || "").match(/(?:^|\s)#([\p{L}\p{N}_]{2,30})/u);
   return match ? `#${match[1]}` : "";
+}
+
+async function attachYaldaVoteToDiscussion(env, message) {
+  const participantMatch = String(message.caption || "").match(/شرکت‌کننده شماره\s+(\d+)/);
+  const channelMessageId = message.forward_origin?.message_id || message.forward_from_message_id || "";
+  let submissionId = participantMatch
+    ? await env.BOT_KV.get(`yalda_participant:${participantMatch[1]}`)
+    : "";
+  if (!submissionId && channelMessageId) {
+    submissionId = await env.BOT_KV.get(`yalda_channel_message:${channelMessageId}`);
+  }
+  if (!submissionId) return;
+
+  const submission = await getJson(env, `yalda:${submissionId}`);
+  if (!submission || submission.voteMessageId) return;
+  const voteMessage = await sendMessage(
+    env,
+    String(message.chat.id),
+    [
+      `🍉 رأی‌گیری شرکت‌کننده شماره ${submission.participantNumber}`,
+      "",
+      "با دکمه زیر رأی بده؛ می‌توانی همین‌جا نظرت را هم بنویسی. هر کاربر فقط یک رأی دارد."
+    ].join("\n"),
+    {
+      ...yaldaVoteKeyboard(submission),
+      reply_parameters: { message_id: message.message_id }
+    }
+  );
+  submission.voteChatId = String(message.chat.id);
+  submission.voteMessageId = voteMessage.result?.message_id || "";
+  submission.discussionRootMessageId = message.message_id;
+  await env.BOT_KV.put(`yalda:${submission.id}`, JSON.stringify(submission));
+  await updateListItem(env, "yalda_submissions", submission.id, (item) => ({ ...item, ...submission }));
 }
 
 async function rejectYaldaSubmission(env, query, submissionId) {
@@ -5537,11 +5600,13 @@ async function handleYaldaVote(env, query, submissionId) {
 }
 
 async function updateYaldaVoteButton(env, submission) {
-  if (!submission.channelMessageId) return;
+  const chatId = submission.voteChatId || (env.CHANNEL_ID || CHANNEL_USERNAME);
+  const messageId = submission.voteMessageId || submission.channelMessageId;
+  if (!messageId) return;
   try {
     await telegram(env, "editMessageReplyMarkup", {
-      chat_id: env.CHANNEL_ID || CHANNEL_USERNAME,
-      message_id: submission.channelMessageId,
+      chat_id: chatId,
+      message_id: messageId,
       reply_markup: yaldaVoteKeyboard(submission).reply_markup
     });
   } catch {
@@ -5560,7 +5625,8 @@ async function listYaldaSubmissions(env, chatId) {
   const rows = [];
   for (const submission of submissions.slice(0, 30)) {
     const status = submission.status === "pending" ? "در انتظار" : submission.status === "published" ? "منتشرشده" : "ردشده";
-    lines.push(`${status} | ${Number(submission.voteCount || 0)} رأی | ${submission.name || "-"} | کد ${submission.id}`);
+    const participantLabel = submission.participantNumber ? `شماره ${submission.participantNumber}` : "بدون شماره";
+    lines.push(`${status} | ${participantLabel} | ${Number(submission.voteCount || 0)} رأی | ${submission.name || "-"}`);
     rows.push([{ text: `👁 مشاهده ${submission.id}`, callback_data: `yalda:view:${submission.id}` }]);
     if (submission.status === "pending") {
       rows.push([
@@ -5597,6 +5663,7 @@ async function viewYaldaSubmission(env, query, submissionId) {
       `نام: ${submission.name || "-"}`,
       `کاربر: ${submission.username ? `@${submission.username}` : submission.userId}`,
       `وضعیت: ${submission.status}`,
+      `شماره شرکت‌کننده: ${submission.participantNumber || "پس از انتشار تعیین می‌شود"}`,
       `رأی: ${Number(submission.voteCount || 0)}`,
       `کد: ${submission.id}`
     ].join("\n"),
