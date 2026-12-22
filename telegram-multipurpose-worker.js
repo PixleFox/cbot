@@ -1638,6 +1638,7 @@ async function handleCallback(query, env) {
   if (!isYaldaVote) await answerCallback(env, query.id);
 
   if (isYaldaVote) {
+    await safeAnswerCallback(env, query.id, { text: "⏳ رأی در حال ثبت است...", show_alert: false });
     await handleYaldaVote(env, query, data.replace("yalda:vote:", ""));
     return;
   }
@@ -5668,23 +5669,19 @@ function yaldaVoteKeyboard(submission) {
 async function handleYaldaVote(env, query, submissionId) {
   const userId = String(query.from.id);
   if (Date.now() > YALDA_CONTEST_END_AT) {
-    await answerCallback(env, query.id, { text: "رأی‌گیری مسابقه یلدا به پایان رسیده است.", show_alert: true });
     return;
   }
   const submission = await getJson(env, `yalda:${submissionId}`);
   if (!submission || submission.status !== "published") {
-    await answerCallback(env, query.id, { text: "این عکس در رأی‌گیری فعال نیست.", show_alert: true });
     return;
   }
 
   const voteKey = `yalda_vote:${userId}`;
   const previousId = await env.BOT_KV.get(voteKey);
   if (previousId === submissionId) {
-    await answerCallback(env, query.id, { text: `رأی تو قبلاً ثبت شده است. مجموع: ${Number(submission.voteCount || 0)}`, show_alert: false });
     return;
   }
 
-  await answerCallback(env, query.id, { text: "⏳ رأی در حال ثبت است...", show_alert: false });
   try {
     if (previousId) {
       const previous = await getJson(env, `yalda:${previousId}`);
@@ -9669,6 +9666,15 @@ async function sendDocumentFile(env, chatId, document, caption, extra = {}) {
 
 async function answerCallback(env, callbackQueryId, extra = {}) {
   return telegram(env, "answerCallbackQuery", { callback_query_id: callbackQueryId, ...extra });
+}
+
+async function safeAnswerCallback(env, callbackQueryId, extra = {}) {
+  try {
+    return await answerCallback(env, callbackQueryId, extra);
+  } catch {
+    // A stale Telegram callback must never prevent the requested action.
+    return null;
+  }
 }
 
 async function sendDocument(env, chatId, content, filename, caption, mimeType = "application/octet-stream") {
