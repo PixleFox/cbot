@@ -656,6 +656,14 @@ export default {
     const url = new URL(request.url);
     if (request.method === "POST" && url.pathname === "/internal/yalda-leaderboard"
       && request.headers.get("x-cclub-admin") === String(env.ADMIN_CHAT_ID)) {
+      if (url.searchParams.get("inspect") === "1") {
+        const items = uniqueListItems(await getList(env, "yalda_submissions"), "id");
+        return Response.json({
+          total: items.length,
+          statuses: items.reduce((result, item) => ({ ...result, [item.status || "unknown"]: Number(result[item.status || "unknown"] || 0) + 1 }), {}),
+          items: items.map((item) => ({ id: item.id, status: item.status, participantNumber: item.participantNumber || null, voteCount: Number(item.voteCount || 0) }))
+        });
+      }
       const result = await publishYaldaLeaderboard(env);
       return Response.json(result);
     }
