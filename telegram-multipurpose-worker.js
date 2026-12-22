@@ -664,7 +664,7 @@ export default {
           items: items.map((item) => ({ id: item.id, status: item.status, participantNumber: item.participantNumber || null, voteCount: Number(item.voteCount || 0) }))
         });
       }
-      const result = await publishYaldaLeaderboard(env);
+      const result = await publishYaldaLeaderboard(env, url.searchParams.get("force") === "1");
       return Response.json(result);
     }
     if (request.method === "GET") {
@@ -6966,7 +6966,7 @@ async function getYaldaBroadcastAudience(env) {
   return recipients;
 }
 
-async function publishYaldaLeaderboard(env) {
+async function publishYaldaLeaderboard(env, force = false) {
   const now = Date.now();
   if (now < YALDA_CONTEST_START_AT || now > YALDA_CONTEST_END_AT) {
     return { ok: true, status: "outside_contest" };
@@ -6974,7 +6974,7 @@ async function publishYaldaLeaderboard(env) {
 
   const stateKey = "yalda_leaderboard_schedule:v1";
   const state = (await getJson(env, stateKey)) || {};
-  if (state.nextAt && Date.parse(state.nextAt) > now) {
+  if (!force && state.nextAt && Date.parse(state.nextAt) > now) {
     return { ok: true, status: "not_due", nextAt: state.nextAt };
   }
 
@@ -7015,11 +7015,18 @@ async function publishYaldaLeaderboard(env) {
   }
   lines.push("", "💬 برای دیدن عکس‌ها، ثبت نظر و رأی دادن، پست‌های مسابقه را در کانال ببین.");
 
-  const sent = await sendMessage(
-    env,
-    env.CHANNEL_ID || CHANNEL_USERNAME,
-    appendCClubPostFooter(lines.join("\n"), TELEGRAM_MESSAGE_LIMIT)
-  );
+  const leaderboardText = appendCClubPostFooter(lines.join("\n"), TELEGRAM_MESSAGE_LIMIT);
+  let sent;
+  if (force && state.channelMessageId) {
+    sent = await editMessageText(
+      env,
+      env.CHANNEL_ID || CHANNEL_USERNAME,
+      state.channelMessageId,
+      leaderboardText
+    );
+  } else {
+    sent = await sendMessage(env, env.CHANNEL_ID || CHANNEL_USERNAME, leaderboardText);
+  }
   const nextAt = new Date(now + 8 * 60 * 60 * 1000).toISOString();
   await env.BOT_KV.put(stateKey, JSON.stringify({
     lastPublishedAt: new Date(now).toISOString(),
@@ -7027,7 +7034,7 @@ async function publishYaldaLeaderboard(env) {
     participantCount: submissions.length,
     channelMessageId: sent.result?.message_id || ""
   }), { expirationTtl: 60 * 60 * 24 * 30 });
-  return { ok: true, status: "published", participantCount: submissions.length, nextAt };
+  return { ok: true, status: force && state.channelMessageId ? "updated" : "published", participantCount: submissions.length, nextAt };
 }
 
 async function ensureYaldaPublishedNumbers(env, submissions) {
@@ -7426,7 +7433,8 @@ function appendCClubPostFooter(value, maxLength = TELEGRAM_MESSAGE_LIMIT) {
   const lines = String(value || "").trim().split("\n");
   const footerStart = lines.findIndex((line, index) =>
     index >= Math.max(0, lines.length - 14)
-      && (line.includes("کانال اصلی:") || line.trim() === "━━━━━━━━━━━━━━")
+      && (line.includes("کانال اصلی:")
+        || (line.trim() === "━━━━━━━━━━━━━━" && String(lines[index + 1] || "").includes("کانال اصلی:")))
   );
   if (footerStart >= 0) lines.splice(footerStart);
 
