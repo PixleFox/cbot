@@ -653,6 +653,12 @@ const ADMIN_MENU = [
 
 export default {
   async fetch(request, env) {
+    const url = new URL(request.url);
+    if (request.method === "POST" && url.pathname === "/internal/yalda-leaderboard"
+      && request.headers.get("x-cclub-admin") === String(env.ADMIN_CHAT_ID)) {
+      const result = await publishYaldaLeaderboard(env);
+      return Response.json(result);
+    }
     if (request.method === "GET") {
       return new Response("C Club Telegram bot is running.");
     }
@@ -682,6 +688,7 @@ export default {
       await publishWeeklyBullRegistrationPost(env);
       await scheduleEngagementCampaign(env);
       await scheduleYaldaCallout(env);
+      await publishYaldaLeaderboard(env);
       await Promise.all([
         migrationQueued ? Promise.resolve() : processBroadcastQueue(env),
         publishDueSpecialPosts(env),
@@ -6949,6 +6956,92 @@ async function getYaldaBroadcastAudience(env) {
   const recipients = [...userIds];
   await env.BOT_KV.put(cacheKey, JSON.stringify(recipients), { expirationTtl: 60 * 60 * 24 * 10 });
   return recipients;
+}
+
+async function publishYaldaLeaderboard(env) {
+  const now = Date.now();
+  if (now < YALDA_CONTEST_START_AT || now > YALDA_CONTEST_END_AT) {
+    return { ok: true, status: "outside_contest" };
+  }
+
+  const stateKey = "yalda_leaderboard_schedule:v1";
+  const state = (await getJson(env, stateKey)) || {};
+  if (state.nextAt && Date.parse(state.nextAt) > now) {
+    return { ok: true, status: "not_due", nextAt: state.nextAt };
+  }
+
+  const submissionRefs = uniqueListItems(await getList(env, "yalda_submissions"), "id");
+  const numberedRefs = await ensureYaldaPublishedNumbers(env, submissionRefs);
+  const submissions = numberedRefs.filter((item) => item.status === "published")
+    .sort((a, b) => Number(b.voteCount || 0) - Number(a.voteCount || 0)
+      || Date.parse(a.publishedAt || a.createdAt || 0) - Date.parse(b.publishedAt || b.createdAt || 0));
+
+  const lines = [
+    "🍉 رتبه‌بندی زنده مسابقه عکس یلدا",
+    "━━━━━━━━━━━━━━",
+    ""
+  ];
+  if (!submissions.length) {
+    lines.push("هنوز عکس تأیید و منتشرشده‌ای وارد مسابقه نشده است.");
+  } else {
+    const topVotes = Number(submissions[0].voteCount || 0);
+    const leaders = submissions.filter((item) => Number(item.voteCount || 0) === topVotes);
+    if (topVotes > 0 && leaders.length === 1) {
+      lines.push(`🏆 صدرنشین فعلی: شرکت‌کننده شماره ${leaders[0].participantNumber || leaders[0].id} با ${topVotes} رأی`);
+    } else if (topVotes > 0) {
+      lines.push(`🏆 صدرنشینان مشترک: ${leaders.map((item) => `شماره ${item.participantNumber || item.id}`).join("، ")} با ${topVotes} رأی`);
+    } else {
+      lines.push("⏳ هنوز رأیی ثبت نشده است.");
+    }
+    lines.push("", "📊 فهرست شرکت‌کننده‌ها:");
+    for (let index = 0; index < submissions.length; index += 1) {
+      const item = submissions[index];
+      const medal = index === 0 ? "🥇" : index === 1 ? "🥈" : index === 2 ? "🥉" : `${index + 1}.`;
+      const row = `${medal} شماره ${item.participantNumber || item.id} — ${Number(item.voteCount || 0)} رأی${item.hashtag ? ` — ${item.hashtag}` : ""}`;
+      if ([...lines, row].join("\n").length > 3400) {
+        lines.push(`... و ${submissions.length - index} شرکت‌کننده دیگر`);
+        break;
+      }
+      lines.push(row);
+    }
+  }
+  lines.push("", "💬 برای دیدن عکس‌ها، ثبت نظر و رأی دادن، پست‌های مسابقه را در کانال ببین.");
+
+  const sent = await sendMessage(
+    env,
+    env.CHANNEL_ID || CHANNEL_USERNAME,
+    appendCClubPostFooter(lines.join("\n"), TELEGRAM_MESSAGE_LIMIT)
+  );
+  const nextAt = new Date(now + 8 * 60 * 60 * 1000).toISOString();
+  await env.BOT_KV.put(stateKey, JSON.stringify({
+    lastPublishedAt: new Date(now).toISOString(),
+    nextAt,
+    participantCount: submissions.length,
+    channelMessageId: sent.result?.message_id || ""
+  }), { expirationTtl: 60 * 60 * 24 * 30 });
+  return { ok: true, status: "published", participantCount: submissions.length, nextAt };
+}
+
+async function ensureYaldaPublishedNumbers(env, submissions) {
+  const published = submissions
+    .filter((item) => item.status === "published")
+    .sort((a, b) => Date.parse(a.publishedAt || a.createdAt || 0) - Date.parse(b.publishedAt || b.createdAt || 0));
+  const used = new Set(published.map((item) => Number(item.participantNumber || 0)).filter(Boolean));
+  let next = 1;
+  let changed = false;
+  for (const item of published) {
+    if (item.participantNumber) continue;
+    while (used.has(next)) next += 1;
+    item.participantNumber = next;
+    used.add(next);
+    changed = true;
+    next += 1;
+  }
+  if (changed) {
+    await env.BOT_KV.put("list:yalda_submissions", JSON.stringify(submissions.slice(-500)));
+    await env.BOT_KV.put("yalda_participant_counter", String(Math.max(0, ...used)));
+  }
+  return submissions;
 }
 
 async function scheduleEngagementCampaign(env) {
