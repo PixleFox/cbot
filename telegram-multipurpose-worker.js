@@ -7090,9 +7090,9 @@ async function publishYaldaLeaderboard(env, force = false) {
     const topVotes = Number(submissions[0].voteCount || 0);
     const leaders = submissions.filter((item) => Number(item.voteCount || 0) === topVotes);
     if (topVotes > 0 && leaders.length === 1) {
-      lines.push(`🏆 صدرنشین فعلی: شرکت‌کننده شماره ${leaders[0].participantNumber || leaders[0].id} با ${topVotes} رأی`);
+      lines.push(`🏆 صدرنشین فعلی: ${yaldaParticipantLink(env, leaders[0])} با ${topVotes} رأی`);
     } else if (topVotes > 0) {
-      lines.push(`🏆 صدرنشینان مشترک: ${leaders.map((item) => `شماره ${item.participantNumber || item.id}`).join("، ")} با ${topVotes} رأی`);
+      lines.push(`🏆 صدرنشینان مشترک: ${leaders.map((item) => yaldaParticipantLink(env, item)).join("، ")} با ${topVotes} رأی`);
     } else {
       lines.push("⏳ هنوز رأیی ثبت نشده است.");
     }
@@ -7100,7 +7100,7 @@ async function publishYaldaLeaderboard(env, force = false) {
     for (let index = 0; index < submissions.length; index += 1) {
       const item = submissions[index];
       const medal = index === 0 ? "🥇" : index === 1 ? "🥈" : index === 2 ? "🥉" : `${index + 1}.`;
-      const row = `${medal} شماره ${item.participantNumber || item.id} — ${Number(item.voteCount || 0)} رأی${item.hashtag ? ` — ${item.hashtag}` : ""}`;
+      const row = `${medal} ${yaldaParticipantLink(env, item)} — ${Number(item.voteCount || 0)} رأی${item.hashtag ? ` — ${escapeHtml(item.hashtag)}` : ""}`;
       if ([...lines, row].join("\n").length > 3400) {
         lines.push(`... و ${submissions.length - index} شرکت‌کننده دیگر`);
         break;
@@ -7119,14 +7119,15 @@ async function publishYaldaLeaderboard(env, force = false) {
         env,
         env.CHANNEL_ID || CHANNEL_USERNAME,
         state.channelMessageId,
-        leaderboardText
+        leaderboardText,
+        { parse_mode: "HTML" }
       );
       updatedExisting = true;
     } catch {
-      sent = await sendMessage(env, env.CHANNEL_ID || CHANNEL_USERNAME, leaderboardText);
+      sent = await sendMessage(env, env.CHANNEL_ID || CHANNEL_USERNAME, leaderboardText, { parse_mode: "HTML" });
     }
   } else {
-    sent = await sendMessage(env, env.CHANNEL_ID || CHANNEL_USERNAME, leaderboardText);
+    sent = await sendMessage(env, env.CHANNEL_ID || CHANNEL_USERNAME, leaderboardText, { parse_mode: "HTML" });
   }
   const nextAt = new Date(now + 8 * 60 * 60 * 1000).toISOString();
   await env.BOT_KV.put(stateKey, JSON.stringify({
@@ -7136,6 +7137,13 @@ async function publishYaldaLeaderboard(env, force = false) {
     channelMessageId: sent.result?.message_id || ""
   }), { expirationTtl: 60 * 60 * 24 * 30 });
   return { ok: true, status: updatedExisting ? "updated" : "published", participantCount: submissions.length, nextAt };
+}
+
+function yaldaParticipantLink(env, submission) {
+  const label = `شرکت‌کننده شماره ${submission.participantNumber || submission.id}`;
+  const username = String(env.CHANNEL_ID || CHANNEL_USERNAME).trim().replace(/^@/, "");
+  if (!submission.channelMessageId || !/^[A-Za-z0-9_]{5,32}$/.test(username)) return escapeHtml(label);
+  return `<a href="https://t.me/${username}/${submission.channelMessageId}">${escapeHtml(label)}</a>`;
 }
 
 async function ensureYaldaPublishedNumbers(env, submissions) {
