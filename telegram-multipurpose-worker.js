@@ -56,6 +56,9 @@ const YALDA_CONTEST_START_AT = Date.parse("2026-12-16T20:30:00.000Z");
 const YALDA_CONTEST_END_AT = Date.parse("2026-12-24T20:29:59.000Z");
 const YALDA_CALLOUT_START_DATE = "2026-12-17";
 const YALDA_CALLOUT_END_DATE = "2026-12-24";
+const YALDA_VOTE_SHARD_COUNT = 16;
+const YALDA_VOTE_MIGRATION_KEY = "yalda_vote_migration:v3";
+const YALDA_VOTE_BASELINE_KEY = "yalda_vote_baseline:v3";
 const YALDA_CALLOUT_BODY = [
   "🍉 مسابقه عکس شب یلدا C Club",
   "",
@@ -667,6 +670,12 @@ export default {
       const result = await publishYaldaLeaderboard(env, url.searchParams.get("force") === "1");
       return Response.json(result);
     }
+    if (request.method === "POST" && url.pathname === "/internal/yalda-votes-repair"
+      && request.headers.get("x-cclub-admin") === String(env.ADMIN_CHAT_ID)) {
+      const migration = await migrateLegacyYaldaVotes(env, 20);
+      const reconciliation = migration.done ? await reconcileYaldaVotes(env) : null;
+      return Response.json({ ok: true, migration, reconciliation });
+    }
     if (request.method === "GET") {
       return new Response("C Club Telegram bot is running.");
     }
@@ -696,6 +705,7 @@ export default {
       await publishWeeklyBullRegistrationPost(env);
       await scheduleEngagementCampaign(env);
       await scheduleYaldaCallout(env);
+      await migrateLegacyYaldaVotes(env, 5);
       await publishYaldaLeaderboard(env);
       await Promise.all([
         migrationQueued ? Promise.resolve() : processBroadcastQueue(env),
@@ -1638,7 +1648,6 @@ async function handleCallback(query, env) {
   if (!isYaldaVote) await answerCallback(env, query.id);
 
   if (isYaldaVote) {
-    await safeAnswerCallback(env, query.id, { text: "⏳ رأی در حال ثبت است...", show_alert: false });
     await handleYaldaVote(env, query, data.replace("yalda:vote:", ""));
     return;
   }
@@ -5669,36 +5678,35 @@ function yaldaVoteKeyboard(submission) {
 async function handleYaldaVote(env, query, submissionId) {
   const userId = String(query.from.id);
   if (Date.now() > YALDA_CONTEST_END_AT) {
+    await safeAnswerCallback(env, query.id, { text: "رأی‌گیری مسابقه یلدا به پایان رسیده است.", show_alert: true });
     return;
   }
   const submission = await getJson(env, `yalda:${submissionId}`);
   if (!submission || submission.status !== "published") {
-    return;
-  }
-
-  const voteKey = `yalda_vote:${userId}`;
-  const previousId = await env.BOT_KV.get(voteKey);
-  if (previousId === submissionId) {
+    await safeAnswerCallback(env, query.id, { text: "این عکس در رأی‌گیری فعال نیست.", show_alert: true });
     return;
   }
 
   try {
-    if (previousId) {
-      const previous = await getJson(env, `yalda:${previousId}`);
-      if (previous?.status === "published") {
-        previous.voteCount = Math.max(0, Number(previous.voteCount || 0) - 1);
-        await env.BOT_KV.put(`yalda:${previous.id}`, JSON.stringify(previous));
-        await updateListItem(env, "yalda_submissions", previous.id, (item) => ({ ...item, voteCount: previous.voteCount }));
-        await updateYaldaVoteButton(env, previous);
-      }
+    const shardKey = `yalda_vote_shard:v3:${yaldaVoteShard(userId)}`;
+    const shard = (await getJson(env, shardKey)) || {};
+    const legacyVote = await env.BOT_KV.get(`yalda_vote:${userId}`);
+    const existing = shard[userId];
+    const currentVote = existing?.submissionId || legacyVote || "";
+    if (currentVote === submissionId) {
+      await safeAnswerCallback(env, query.id, { text: "✅ رأی تو قبلاً ثبت شده است.", show_alert: false });
+      return;
     }
 
-    submission.voteCount = Number(submission.voteCount || 0) + 1;
-    await env.BOT_KV.put(`yalda:${submission.id}`, JSON.stringify(submission));
-    await updateListItem(env, "yalda_submissions", submission.id, (item) => ({ ...item, voteCount: submission.voteCount }));
-    await env.BOT_KV.put(voteKey, submission.id, { expirationTtl: 60 * 60 * 24 * 60 });
-    await updateYaldaVoteButton(env, submission);
+    shard[userId] = {
+      baseSubmissionId: existing?.baseSubmissionId ?? legacyVote ?? "",
+      submissionId,
+      updatedAt: new Date().toISOString()
+    };
+    await env.BOT_KV.put(shardKey, JSON.stringify(shard), { expirationTtl: 60 * 60 * 24 * 60 });
+    await safeAnswerCallback(env, query.id, { text: "✅ رأی تو ثبت شد.", show_alert: false });
   } catch (error) {
+    await safeAnswerCallback(env, query.id, { text: "❌ ثبت رأی انجام نشد؛ چند لحظه بعد دوباره بزن.", show_alert: true });
     await safeNotifyAdmin(env, `⚠️ خطای ثبت رأی یلدا\n\nکاربر: ${userId}\nشرکت‌کننده: ${submissionId}\n${String(error?.stack || error)}`);
     try {
       await sendMessage(env, userId, "❌ ثبت رأی کامل نشد. لطفاً دوباره دکمه رأی را بزن.");
@@ -5706,6 +5714,12 @@ async function handleYaldaVote(env, query, submissionId) {
       // The voter may not have started a private chat with the bot.
     }
   }
+}
+
+function yaldaVoteShard(userId) {
+  let hash = 0;
+  for (const char of String(userId)) hash = ((hash * 31) + char.charCodeAt(0)) >>> 0;
+  return hash % YALDA_VOTE_SHARD_COUNT;
 }
 
 async function updateYaldaVoteButton(env, submission) {
@@ -6972,6 +6986,79 @@ async function getYaldaBroadcastAudience(env) {
   return recipients;
 }
 
+async function migrateLegacyYaldaVotes(env, batchSize = 5) {
+  const completedBaseline = await getJson(env, YALDA_VOTE_BASELINE_KEY);
+  if (completedBaseline) return { done: true, processed: Number(completedBaseline.processed || 0) };
+
+  const state = (await getJson(env, YALDA_VOTE_MIGRATION_KEY)) || { cursor: undefined, counts: {}, processed: 0 };
+  const page = await env.BOT_KV.list({
+    prefix: "yalda_vote:",
+    limit: Math.max(1, Math.min(25, Number(batchSize) || 5)),
+    ...(state.cursor ? { cursor: state.cursor } : {})
+  });
+  const values = await Promise.all(page.keys.map((item) => env.BOT_KV.get(item.name)));
+  for (const submissionId of values) {
+    if (!submissionId) continue;
+    state.counts[submissionId] = Number(state.counts[submissionId] || 0) + 1;
+    state.processed += 1;
+  }
+
+  if (page.list_complete) {
+    const baseline = {
+      counts: state.counts,
+      processed: state.processed,
+      completedAt: new Date().toISOString()
+    };
+    await env.BOT_KV.put(YALDA_VOTE_BASELINE_KEY, JSON.stringify(baseline), { expirationTtl: 60 * 60 * 24 * 60 });
+    await env.BOT_KV.delete(YALDA_VOTE_MIGRATION_KEY);
+    return { done: true, processed: state.processed, counts: state.counts };
+  }
+
+  state.cursor = page.cursor;
+  await env.BOT_KV.put(YALDA_VOTE_MIGRATION_KEY, JSON.stringify(state), { expirationTtl: 60 * 60 * 24 * 7 });
+  return { done: false, processed: state.processed };
+}
+
+async function reconcileYaldaVotes(env) {
+  const baseline = await getJson(env, YALDA_VOTE_BASELINE_KEY);
+  if (!baseline) return { updated: false, reason: "migration_pending" };
+
+  const totals = new Map(Object.entries(baseline.counts || {}).map(([id, count]) => [id, Number(count || 0)]));
+  const shards = await Promise.all(
+    Array.from({ length: YALDA_VOTE_SHARD_COUNT }, (_, index) => getJson(env, `yalda_vote_shard:v3:${index}`))
+  );
+  for (const shard of shards) {
+    for (const ballot of Object.values(shard || {})) {
+      const baseId = String(ballot?.baseSubmissionId || "");
+      const currentId = String(ballot?.submissionId || "");
+      if (baseId && baseId !== currentId) totals.set(baseId, Math.max(0, Number(totals.get(baseId) || 0) - 1));
+      if (currentId && baseId !== currentId) totals.set(currentId, Number(totals.get(currentId) || 0) + 1);
+    }
+  }
+
+  const submissions = uniqueListItems(await getList(env, "yalda_submissions"), "id");
+  const changed = [];
+  for (const submission of submissions) {
+    if (submission.status !== "published") continue;
+    const voteCount = Number(totals.get(submission.id) || 0);
+    if (Number(submission.voteCount || 0) === voteCount) continue;
+    submission.voteCount = voteCount;
+    changed.push(submission);
+  }
+  if (!changed.length) return { updated: false, changed: 0, totalVotes: [...totals.values()].reduce((sum, count) => sum + count, 0) };
+
+  await env.BOT_KV.put("list:yalda_submissions", JSON.stringify(submissions.slice(-500)));
+  for (const submission of changed) {
+    await env.BOT_KV.put(`yalda:${submission.id}`, JSON.stringify(submission));
+    await updateYaldaVoteButton(env, submission);
+  }
+  return {
+    updated: true,
+    changed: changed.length,
+    totalVotes: [...totals.values()].reduce((sum, count) => sum + count, 0)
+  };
+}
+
 async function publishYaldaLeaderboard(env, force = false) {
   const now = Date.now();
   if (now < YALDA_CONTEST_START_AT || now > YALDA_CONTEST_END_AT) {
@@ -6983,6 +7070,8 @@ async function publishYaldaLeaderboard(env, force = false) {
   if (!force && state.nextAt && Date.parse(state.nextAt) > now) {
     return { ok: true, status: "not_due", nextAt: state.nextAt };
   }
+
+  await reconcileYaldaVotes(env);
 
   const submissionRefs = uniqueListItems(await getList(env, "yalda_submissions"), "id");
   const numberedRefs = await ensureYaldaPublishedNumbers(env, submissionRefs);
