@@ -661,11 +661,25 @@ export default {
       && request.headers.get("x-cclub-admin") === String(env.ADMIN_CHAT_ID)) {
       if (url.searchParams.get("inspect") === "1") {
         const items = uniqueListItems(await getList(env, "yalda_submissions"), "id");
+        const voteAudit = await getYaldaVoteShardAudit(env);
+        const totalVotes = items
+          .filter((item) => item.status === "published")
+          .reduce((sum, item) => sum + Number(item.voteCount || 0), 0);
         return Response.json({
           total: items.length,
+          totalVotes,
+          voteAudit,
           statuses: items.reduce((result, item) => ({ ...result, [item.status || "unknown"]: Number(result[item.status || "unknown"] || 0) + 1 }), {}),
           items: items.map((item) => ({ id: item.id, status: item.status, participantNumber: item.participantNumber || null, voteCount: Number(item.voteCount || 0) }))
         });
+      }
+      if (url.searchParams.get("writeTest") === "1") {
+        try {
+          await env.BOT_KV.put("yalda_vote_write_test", new Date().toISOString(), { expirationTtl: 60 });
+          return Response.json({ ok: true, writable: true });
+        } catch (error) {
+          return Response.json({ ok: false, writable: false, error: String(error?.message || error) }, { status: 500 });
+        }
       }
       const result = await publishYaldaLeaderboard(env, url.searchParams.get("force") === "1");
       return Response.json(result);
@@ -7059,6 +7073,25 @@ async function reconcileYaldaVotes(env) {
   };
 }
 
+async function getYaldaVoteShardAudit(env) {
+  const shards = await Promise.all(
+    Array.from({ length: YALDA_VOTE_SHARD_COUNT }, (_, index) => getJson(env, `yalda_vote_shard:v3:${index}`))
+  );
+  let ballots = 0;
+  let newVoters = 0;
+  let changedExistingVotes = 0;
+  for (const shard of shards) {
+    for (const ballot of Object.values(shard || {})) {
+      ballots += 1;
+      const baseId = String(ballot?.baseSubmissionId || "");
+      const currentId = String(ballot?.submissionId || "");
+      if (!baseId && currentId) newVoters += 1;
+      if (baseId && currentId && baseId !== currentId) changedExistingVotes += 1;
+    }
+  }
+  return { ballots, newVoters, changedExistingVotes };
+}
+
 async function publishYaldaLeaderboard(env, force = false) {
   const now = Date.now();
   if (now < YALDA_CONTEST_START_AT || now > YALDA_CONTEST_END_AT) {
@@ -7087,6 +7120,7 @@ async function publishYaldaLeaderboard(env, force = false) {
   if (!submissions.length) {
     lines.push("هنوز عکس تأیید و منتشرشده‌ای وارد مسابقه نشده است.");
   } else {
+    const totalVotes = submissions.reduce((sum, item) => sum + Number(item.voteCount || 0), 0);
     const topVotes = Number(submissions[0].voteCount || 0);
     const leaders = submissions.filter((item) => Number(item.voteCount || 0) === topVotes);
     if (topVotes > 0 && leaders.length === 1) {
@@ -7096,6 +7130,7 @@ async function publishYaldaLeaderboard(env, force = false) {
     } else {
       lines.push("⏳ هنوز رأیی ثبت نشده است.");
     }
+    lines.push(`🗳 مجموع آرای معتبر: ${totalVotes}`);
     lines.push("", "📊 فهرست شرکت‌کننده‌ها:");
     for (let index = 0; index < submissions.length; index += 1) {
       const item = submissions[index];
