@@ -7080,6 +7080,7 @@ async function getYaldaVoteShardAudit(env) {
   let ballots = 0;
   let newVoters = 0;
   let changedExistingVotes = 0;
+  const transitions = {};
   for (const shard of shards) {
     for (const ballot of Object.values(shard || {})) {
       ballots += 1;
@@ -7087,9 +7088,11 @@ async function getYaldaVoteShardAudit(env) {
       const currentId = String(ballot?.submissionId || "");
       if (!baseId && currentId) newVoters += 1;
       if (baseId && currentId && baseId !== currentId) changedExistingVotes += 1;
+      const transition = `${baseId || "new"}->${currentId || "none"}`;
+      transitions[transition] = Number(transitions[transition] || 0) + 1;
     }
   }
-  return { ballots, newVoters, changedExistingVotes };
+  return { ballots, newVoters, changedExistingVotes, transitions };
 }
 
 async function publishYaldaLeaderboard(env, force = false) {
