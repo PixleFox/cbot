@@ -56,7 +56,7 @@ const YALDA_CONTEST_START_AT = Date.parse("2026-12-16T20:30:00.000Z");
 const YALDA_CONTEST_END_AT = Date.parse("2026-12-24T20:29:59.000Z");
 const YALDA_FINAL_AT = Date.parse("2026-12-24T20:30:00.000Z");
 const YALDA_FINAL_KEY = "yalda_final_result:2026";
-const YALDA_GROUP_BALLOT = { id: "344a09d5", participantNumber: 4, votes: 37 };
+const YALDA_GROUP_BALLOT = { id: "344a09d5", participantNumber: 4, votes: 39 };
 const YALDA_CALLOUT_START_DATE = "2026-12-17";
 const YALDA_CALLOUT_END_DATE = "2026-12-24";
 const YALDA_VOTE_SHARD_COUNT = 16;
@@ -7127,7 +7127,7 @@ async function publishYaldaFinalResult(env) {
       const groupVotes = item.id === YALDA_GROUP_BALLOT.id
         && Number(item.participantNumber) === YALDA_GROUP_BALLOT.participantNumber
         ? YALDA_GROUP_BALLOT.votes : 0;
-      return { item, botVotes, groupVotes, votes: botVotes + groupVotes };
+      return { item, groupVotes, votes: botVotes + groupVotes };
     })
     .sort((a, b) => b.votes - a.votes || a.item.participantNumber - b.item.participantNumber);
   if (!results.some((result) => result.groupVotes)) throw new Error("Yalda participant 4 not found");
@@ -7138,13 +7138,11 @@ async function publishYaldaFinalResult(env) {
     "",
     `🏆 ${leaders.length === 1 ? "برنده" : "صدرنشینان مشترک"}: ${leaders.map(({ item }) => yaldaParticipantLink(env, item)).join("، ")} با ${leaders[0].votes} رأی`,
     "",
-    `آرای ثبت‌شده در ربات: ${results.reduce((sum, { botVotes }) => sum + botVotes, 0)}`,
-    `آرای خارج از ربات، طبق اعلام مدیر گروه: ${YALDA_GROUP_BALLOT.votes}`,
     `مجموع: ${results.reduce((sum, { votes }) => sum + votes, 0)} رأی`,
     ""
   ];
-  for (const { item, botVotes, groupVotes, votes } of results) {
-    const row = `${yaldaParticipantLink(env, item)}: ${votes} رأی${groupVotes ? ` (${botVotes} ربات + ${groupVotes} گروه)` : ""}`;
+  for (const { item, votes } of results) {
+    const row = `${yaldaParticipantLink(env, item)}: ${votes} رأی`;
     if (lines.join("\n").length + row.length > 3700) break;
     lines.push(row);
   }
