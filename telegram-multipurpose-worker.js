@@ -685,6 +685,10 @@ export default {
                 && item.status === "published"),
             cronCheckedAt: await env.BOT_KV.get(YALDA_FINAL_PREFLIGHT_KEY),
             groupVoteButton: await getJson(env, YALDA_GROUP_BUTTON_SYNC_KEY),
+            groupVoteButtonTargetReady: Boolean(yaldaVoteThread(
+              await getJson(env, `yalda:${YALDA_GROUP_BALLOT.id}`),
+              items.find((item) => item.id === YALDA_GROUP_BALLOT.id)
+            )),
             published: await getJson(env, YALDA_FINAL_KEY)
           },
           statuses: items.reduce((result, item) => ({ ...result, [item.status || "unknown"]: Number(result[item.status || "unknown"] || 0) + 1 }), {}),
@@ -5733,14 +5737,17 @@ function yaldaGroupVotes(submission) {
 async function syncYaldaGroupVoteButton(env) {
   if (!isYaldaContestOpen() || await getJson(env, YALDA_GROUP_BUTTON_SYNC_KEY)) return;
   const submission = await getJson(env, `yalda:${YALDA_GROUP_BALLOT.id}`);
-  if (submission?.status !== "published" || !submission.voteChatId || !submission.voteMessageId) return;
+  if (submission?.status !== "published") return;
+  const thread = yaldaVoteThread(submission)
+    || yaldaVoteThread((await getList(env, "yalda_submissions")).find((item) => item.id === submission.id));
+  if (!thread) return;
   const totals = await getYaldaVoteTotals(env);
   if (!totals) return;
   submission.voteCount = totals.get(submission.id) || 0;
   try {
     await telegram(env, "editMessageReplyMarkup", {
-      chat_id: submission.voteChatId,
-      message_id: submission.voteMessageId,
+      chat_id: thread.voteChatId,
+      message_id: thread.voteMessageId,
       reply_markup: yaldaVoteKeyboard(submission).reply_markup
     });
   } catch (error) {
@@ -5749,6 +5756,10 @@ async function syncYaldaGroupVoteButton(env) {
   await env.BOT_KV.put(YALDA_GROUP_BUTTON_SYNC_KEY, JSON.stringify({
     count: submission.voteCount + yaldaGroupVotes(submission)
   }));
+}
+
+function yaldaVoteThread(...records) {
+  return records.find((item) => item?.voteChatId && item.voteMessageId);
 }
 
 async function handleYaldaVote(env, query, submissionId) {
