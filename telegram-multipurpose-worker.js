@@ -56,6 +56,8 @@ const YALDA_CONTEST_START_AT = Date.parse("2026-12-16T20:30:00.000Z");
 const YALDA_CONTEST_END_AT = Date.parse("2026-12-24T20:29:59.000Z");
 const YALDA_FINAL_AT = Date.parse("2026-12-24T20:30:00.000Z");
 const YALDA_FINAL_KEY = "yalda_final_result:2026";
+const YALDA_FINAL_PREFLIGHT_KEY = "yalda_final_preflight:2026";
+const YALDA_FINAL_PREFLIGHT_UNTIL = Date.parse("2026-12-24T15:55:00.000Z");
 const YALDA_GROUP_BALLOT = { id: "344a09d5", participantNumber: 4, votes: 39 };
 const YALDA_CALLOUT_START_DATE = "2026-12-17";
 const YALDA_CALLOUT_END_DATE = "2026-12-24";
@@ -673,7 +675,14 @@ export default {
           totalVotes,
           voteAudit,
           finalAnnouncement: {
+            release: "yalda-final-2026-v3",
             scheduledAt: new Date(YALDA_FINAL_AT).toISOString(),
+            target: env.CHANNEL_ID || CHANNEL_USERNAME,
+            tallyReady: Boolean(await getJson(env, YALDA_VOTE_BASELINE_KEY))
+              && items.some((item) => item.id === YALDA_GROUP_BALLOT.id
+                && Number(item.participantNumber) === YALDA_GROUP_BALLOT.participantNumber
+                && item.status === "published"),
+            cronCheckedAt: await env.BOT_KV.get(YALDA_FINAL_PREFLIGHT_KEY),
             published: await getJson(env, YALDA_FINAL_KEY)
           },
           statuses: items.reduce((result, item) => ({ ...result, [item.status || "unknown"]: Number(result[item.status || "unknown"] || 0) + 1 }), {}),
@@ -723,6 +732,10 @@ export default {
     ctx.waitUntil((async () => {
       try {
         await publishYaldaFinalResult(env);
+        if (Date.now() < YALDA_FINAL_PREFLIGHT_UNTIL
+          && !(await env.BOT_KV.get(YALDA_FINAL_PREFLIGHT_KEY))) {
+          await env.BOT_KV.put(YALDA_FINAL_PREFLIGHT_KEY, new Date(controller.scheduledTime).toISOString());
+        }
       } catch (error) {
         console.error("Yalda final result publication failed:", error);
       }
