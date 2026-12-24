@@ -59,6 +59,7 @@ const YALDA_FINAL_KEY = "yalda_final_result:2026";
 const YALDA_FINAL_PREFLIGHT_KEY = "yalda_final_preflight:2026";
 const YALDA_FINAL_PREFLIGHT_UNTIL = Date.parse("2026-12-24T15:55:00.000Z");
 const YALDA_GROUP_BALLOT = { id: "344a09d5", participantNumber: 4, votes: 39 };
+const YALDA_GROUP_BUTTON_SYNC_KEY = "yalda_group_button_sync:2026";
 const YALDA_CALLOUT_START_DATE = "2026-12-17";
 const YALDA_CALLOUT_END_DATE = "2026-12-24";
 const YALDA_VOTE_SHARD_COUNT = 16;
@@ -683,6 +684,7 @@ export default {
                 && Number(item.participantNumber) === YALDA_GROUP_BALLOT.participantNumber
                 && item.status === "published"),
             cronCheckedAt: await env.BOT_KV.get(YALDA_FINAL_PREFLIGHT_KEY),
+            groupVoteButton: await getJson(env, YALDA_GROUP_BUTTON_SYNC_KEY),
             published: await getJson(env, YALDA_FINAL_KEY)
           },
           statuses: items.reduce((result, item) => ({ ...result, [item.status || "unknown"]: Number(result[item.status || "unknown"] || 0) + 1 }), {}),
@@ -738,6 +740,11 @@ export default {
         }
       } catch (error) {
         console.error("Yalda final result publication failed:", error);
+      }
+      try {
+        await syncYaldaGroupVoteButton(env);
+      } catch (error) {
+        console.error("Yalda vote button sync failed:", error);
       }
       const migrationQueued = await ensureChannelMigrationBroadcast(env);
       await scheduleFailedMediaBackfill(env);
@@ -5709,9 +5716,39 @@ async function rejectYaldaSubmission(env, query, submissionId) {
 }
 
 function yaldaVoteKeyboard(submission) {
+  const supplementalVotes = yaldaGroupVotes(submission);
+  const count = Number(submission.voteCount || 0) + supplementalVotes;
+  const label = supplementalVotes ? count.toLocaleString("fa-IR") : String(count);
   return keyboard([[
-    { text: `🍉 رأی به این عکس | ${Number(submission.voteCount || 0)}`, callback_data: `yalda:vote:${submission.id}` }
+    { text: `🍉 رأی به این عکس | ${label}`, callback_data: `yalda:vote:${submission.id}` }
   ]]);
+}
+
+function yaldaGroupVotes(submission) {
+  return submission.id === YALDA_GROUP_BALLOT.id
+    && Number(submission.participantNumber) === YALDA_GROUP_BALLOT.participantNumber
+    ? YALDA_GROUP_BALLOT.votes : 0;
+}
+
+async function syncYaldaGroupVoteButton(env) {
+  if (!isYaldaContestOpen() || await getJson(env, YALDA_GROUP_BUTTON_SYNC_KEY)) return;
+  const submission = await getJson(env, `yalda:${YALDA_GROUP_BALLOT.id}`);
+  if (submission?.status !== "published" || !submission.voteChatId || !submission.voteMessageId) return;
+  const totals = await getYaldaVoteTotals(env);
+  if (!totals) return;
+  submission.voteCount = totals.get(submission.id) || 0;
+  try {
+    await telegram(env, "editMessageReplyMarkup", {
+      chat_id: submission.voteChatId,
+      message_id: submission.voteMessageId,
+      reply_markup: yaldaVoteKeyboard(submission).reply_markup
+    });
+  } catch (error) {
+    if (!String(error?.message).includes("message is not modified")) throw error;
+  }
+  await env.BOT_KV.put(YALDA_GROUP_BUTTON_SYNC_KEY, JSON.stringify({
+    count: submission.voteCount + yaldaGroupVotes(submission)
+  }));
 }
 
 async function handleYaldaVote(env, query, submissionId) {
@@ -7137,9 +7174,7 @@ async function publishYaldaFinalResult(env) {
     .filter((item) => item.status === "published")
     .map((item) => {
       const botVotes = totals.get(item.id) || 0;
-      const groupVotes = item.id === YALDA_GROUP_BALLOT.id
-        && Number(item.participantNumber) === YALDA_GROUP_BALLOT.participantNumber
-        ? YALDA_GROUP_BALLOT.votes : 0;
+      const groupVotes = yaldaGroupVotes(item);
       return { item, groupVotes, votes: botVotes + groupVotes };
     })
     .sort((a, b) => b.votes - a.votes || a.item.participantNumber - b.item.participantNumber);
