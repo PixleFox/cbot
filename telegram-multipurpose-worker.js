@@ -54,6 +54,9 @@ const CHANNEL_MIGRATION_MESSAGE = [
 const ENGAGEMENT_CAMPAIGN_ANCHOR_MS = Date.UTC(2026, 10, 28);
 const YALDA_CONTEST_START_AT = Date.parse("2026-12-16T20:30:00.000Z");
 const YALDA_CONTEST_END_AT = Date.parse("2026-12-24T20:29:59.000Z");
+const YALDA_FINAL_AT = Date.parse("2026-12-24T20:30:00.000Z");
+const YALDA_FINAL_KEY = "yalda_final_result:2026";
+const YALDA_GROUP_BALLOT = { id: "344a09d5", participantNumber: 4, votes: 37 };
 const YALDA_CALLOUT_START_DATE = "2026-12-17";
 const YALDA_CALLOUT_END_DATE = "2026-12-24";
 const YALDA_VOTE_SHARD_COUNT = 16;
@@ -669,6 +672,10 @@ export default {
           total: items.length,
           totalVotes,
           voteAudit,
+          finalAnnouncement: {
+            scheduledAt: new Date(YALDA_FINAL_AT).toISOString(),
+            published: await getJson(env, YALDA_FINAL_KEY)
+          },
           statuses: items.reduce((result, item) => ({ ...result, [item.status || "unknown"]: Number(result[item.status || "unknown"] || 0) + 1 }), {}),
           items: items.map((item) => ({ id: item.id, status: item.status, participantNumber: item.participantNumber || null, voteCount: Number(item.voteCount || 0) }))
         });
@@ -714,6 +721,11 @@ export default {
 
   async scheduled(controller, env, ctx) {
     ctx.waitUntil((async () => {
+      try {
+        await publishYaldaFinalResult(env);
+      } catch (error) {
+        console.error("Yalda final result publication failed:", error);
+      }
       const migrationQueued = await ensureChannelMigrationBroadcast(env);
       await scheduleFailedMediaBackfill(env);
       await publishWeeklyBullRegistrationPost(env);
@@ -7033,9 +7045,9 @@ async function migrateLegacyYaldaVotes(env, batchSize = 5) {
   return { done: false, processed: state.processed };
 }
 
-async function reconcileYaldaVotes(env) {
+async function getYaldaVoteTotals(env) {
   const baseline = await getJson(env, YALDA_VOTE_BASELINE_KEY);
-  if (!baseline) return { updated: false, reason: "migration_pending" };
+  if (!baseline) return null;
 
   const totals = new Map(Object.entries(baseline.counts || {}).map(([id, count]) => [id, Number(count || 0)]));
   const shards = await Promise.all(
@@ -7050,6 +7062,12 @@ async function reconcileYaldaVotes(env) {
     }
   }
 
+  return totals;
+}
+
+async function reconcileYaldaVotes(env) {
+  const totals = await getYaldaVoteTotals(env);
+  if (!totals) return { updated: false, reason: "migration_pending" };
   const submissions = uniqueListItems(await getList(env, "yalda_submissions"), "id");
   const changed = [];
   for (const submission of submissions) {
@@ -7093,6 +7111,48 @@ async function getYaldaVoteShardAudit(env) {
     }
   }
   return { ballots, newVoters, changedExistingVotes, transitions };
+}
+
+async function publishYaldaFinalResult(env) {
+  const now = Date.now();
+  if (now < YALDA_FINAL_AT || now >= YALDA_FINAL_AT + 24 * 60 * 60 * 1000) return;
+  if (await getJson(env, YALDA_FINAL_KEY)) return;
+
+  const totals = await getYaldaVoteTotals(env);
+  if (!totals) throw new Error("Vote recount is not ready");
+  const results = uniqueListItems(await getList(env, "yalda_submissions"), "id")
+    .filter((item) => item.status === "published")
+    .map((item) => {
+      const botVotes = totals.get(item.id) || 0;
+      const groupVotes = item.id === YALDA_GROUP_BALLOT.id
+        && Number(item.participantNumber) === YALDA_GROUP_BALLOT.participantNumber
+        ? YALDA_GROUP_BALLOT.votes : 0;
+      return { item, botVotes, groupVotes, votes: botVotes + groupVotes };
+    })
+    .sort((a, b) => b.votes - a.votes || a.item.participantNumber - b.item.participantNumber);
+  if (!results.some((result) => result.groupVotes)) throw new Error("Yalda participant 4 not found");
+
+  const leaders = results.filter((result) => result.votes === results[0].votes);
+  const lines = [
+    "🍉 <b>نتیجه نهایی مسابقه عکس یلدا</b>",
+    "",
+    `🏆 ${leaders.length === 1 ? "برنده" : "صدرنشینان مشترک"}: ${leaders.map(({ item }) => yaldaParticipantLink(env, item)).join("، ")} با ${leaders[0].votes} رأی`,
+    "",
+    `آرای ثبت‌شده در ربات: ${results.reduce((sum, { botVotes }) => sum + botVotes, 0)}`,
+    `آرای خارج از ربات، طبق اعلام مدیر گروه: ${YALDA_GROUP_BALLOT.votes}`,
+    `مجموع: ${results.reduce((sum, { votes }) => sum + votes, 0)} رأی`,
+    ""
+  ];
+  for (const { item, botVotes, groupVotes, votes } of results) {
+    const row = `${yaldaParticipantLink(env, item)}: ${votes} رأی${groupVotes ? ` (${botVotes} ربات + ${groupVotes} گروه)` : ""}`;
+    if (lines.join("\n").length + row.length > 3700) break;
+    lines.push(row);
+  }
+  const sent = await sendMessage(env, env.CHANNEL_ID || CHANNEL_USERNAME, appendCClubPostFooter(lines.join("\n")), { parse_mode: "HTML" });
+  await env.BOT_KV.put(YALDA_FINAL_KEY, JSON.stringify({
+    messageId: sent.result.message_id,
+    publishedAt: new Date().toISOString()
+  }));
 }
 
 async function publishYaldaLeaderboard(env, force = false) {
