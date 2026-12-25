@@ -163,13 +163,15 @@ const ENGAGEMENT_CAMPAIGNS = {
   },
   9: {
     body: [
-      "👤 کارت معرفی تو هنوز فعال نیست.",
+      "🤝 آماده‌ای با اعضای تأییدشده آشنا بشی؟",
       "",
-      "یک عکس انتخابی و معرفی کوتاه ثبت کن تا افراد تأییدشده طرف مقابل بتوانند تو را ببینند. آیدی تلگرام فقط بعد از قبول ارتباط نمایش داده می‌شود."
+      "با یک عکس به انتخاب خودت و یک معرفی کوتاه، کارت معرفی‌ات رو بساز. بعد می‌تونی کارت‌های بقیه رو ببینی و برای کسی که دوست داشتی درخواست آشنایی بفرستی.",
+      "",
+      "🔒 راه تماس فقط بعد از قبول درخواست نمایش داده می‌شه."
     ].join("\n"),
-    buttonText: "➕ ساخت کارت معرفی",
+    buttonText: "👤 ساخت پروفایل آشنایی",
     callbackData: "directory:start",
-    filter: "directory_inactive"
+    filter: "directory_no_card"
   }
 };
 const SERVICE_COSTS = { release: 5, custom_video: 15, gif: 10, custom_image: 5, consultation: 1 };
@@ -7357,6 +7359,7 @@ async function scheduleSingleEngagementCampaign(env, now, tehran, campaignId) {
     const queue = (await getJson(env, "broadcast_queue")) || [];
     const jobId = `engagement:${dateKey}:${campaignId}`;
     const alreadyQueued = queue.some((job) => job.id === jobId);
+    if (campaignId === 9 && !alreadyQueued && queue.some((job) => job.campaignId === campaignId)) return;
     if (!alreadyQueued && queue.length >= 10) return;
 
     if (!alreadyQueued) {
@@ -7421,8 +7424,9 @@ function engagementCampaignIdsForDate(tehran) {
   const daysSinceAnchor = Math.floor((localDateMs - ENGAGEMENT_CAMPAIGN_ANCHOR_MS) / (24 * 60 * 60 * 1000));
   if (daysSinceAnchor < 0) return campaignIds;
   const cycleDay = ((daysSinceAnchor % 28) + 28) % 28;
-  const rotatingCampaignId = ({ 3: 2, 7: 3, 10: 4, 14: 5, 17: 6, 21: 7, 24: 9 })[cycleDay];
+  const rotatingCampaignId = ({ 3: 2, 7: 3, 10: 4, 14: 5, 17: 6, 21: 7 })[cycleDay];
   if (rotatingCampaignId) campaignIds.push(rotatingCampaignId);
+  if (daysSinceAnchor % 2 === 0) campaignIds.push(9);
   return [...new Set(campaignIds)];
 }
 
@@ -7453,10 +7457,10 @@ async function shouldReceiveEngagementCampaign(env, userId, filter) {
   }
   if (filter === "verified_cuckold") return profile.type === "cuckold" && profile.cuckoldVerified;
   if (filter === "unverified_bull") return profile.type === "bull" && !profile.bullVerified;
-  if (filter === "directory_inactive") {
+  if (filter === "directory_no_card" || filter === "directory_inactive") {
     if (!role) return false;
     const card = await getJson(env, `directory:${userId}`);
-    return card?.status !== "active";
+    return !card && !(await getActiveBan(env, userId));
   }
   return false;
 }
