@@ -553,7 +553,6 @@ const TEST_TYPES = [
 ];
 
 const MAIN_MENU = [
-  [{ text: "🍉 ارسال عکس یلدایی | جایزه ۳۰ تتر", callback_data: "yalda:start" }],
   [{ text: "🧪 تست غیرت", callback_data: "menu:test" }],
   [{ text: "⭐ امتیاز من", callback_data: "points:show" }],
   [{ text: "🤝 آشنایی بول و کاکولد", callback_data: "directory:start" }],
@@ -9012,10 +9011,9 @@ async function getMainMenuForUser(env, userId) {
   const profile = await getProfile(env, userId);
   if (!profile?.registered) return LOCKED_MENU;
 
-  const rows = MAIN_MENU.filter((row) => {
-    if (row[0]?.callback_data === "yalda:start" && !isYaldaContestOpen()) return false;
-    return directoryRole(profile) || row[0]?.callback_data !== "directory:start";
-  });
+  const rows = MAIN_MENU.filter((row) =>
+    directoryRole(profile) || row[0]?.callback_data !== "directory:start"
+  );
   if (profile.gender === "male" && profile.type === "cuckold" && !profile.cuckoldVerified) {
     rows.splice(1, 0, [{ text: "🧾 اثبات کاکولدی", callback_data: "proof:start" }]);
   }
